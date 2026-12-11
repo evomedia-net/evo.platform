@@ -21,6 +21,12 @@ model Tenant {
   id          String         @id @default(cuid())
   name        String
   slug        String         @unique
+  /// The platform's workspace id (the access token's `tenant_id`) in platform
+  /// mode; null standalone. This is the identity, NOT the slug: the platform
+  /// frees a slug when its workspace is purged, and a later signup may take
+  /// it. Matching local rows on the slug would bind that new workspace to the
+  /// old one's row and everything stored under it.
+  platformTenantId String?   @unique
   createdAt   DateTime       @default(now())
   updatedAt   DateTime       @updatedAt
   memberships Membership[]
