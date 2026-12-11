@@ -31,6 +31,22 @@ the access token's `sub`; `email` stays unique only among standalone accounts, v
 partial index. The session is bound to the workspace that was actually authenticated
 against — never resolved from the user's other memberships.
 
+**A workspace is `platformTenantId`, not its slug.** The platform frees a slug when its
+workspace is purged, and a later signup may choose it, so a slug match alone says nothing
+about whose data a local row holds. A sign-in is matched to the local `Tenant` on the
+access token's `tenant_id`. The slug is used only to create the row on a workspace's
+first sign-in, or to stamp the id on a row made before the column existed.
+
+If the slug is already bound to a *different* platform workspace, the sign-in is refused
+and the server logs one line starting `[platform] sign-in refused`, naming the slug, the
+local tenant and both ids. Nothing is adopted or renamed for you, because the old row's
+data is yours to decide on. To let the new workspace in, delete the old local `Tenant`
+row and its data, or give it another slug; the next sign-in then creates a fresh row.
+
+Rows from before the column carry no id until their workspace next signs in. If a
+workspace was purged on the platform before that, stamp or retire its local row by hand
+rather than leave it for the slug's next owner to claim.
+
 ## Offline-first sync (the flagship)
 
 - Reads come from a **per-tenant Dexie (IndexedDB) replica** — instant, works offline.

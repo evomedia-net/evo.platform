@@ -5,9 +5,12 @@
 /**
  * JIT provisioning must key local users on the PLATFORM's identity, and the
  * session must be bound to the workspace that was actually authenticated
- * against.
+ * against. The local workspace is keyed the same way, on the platform's
+ * workspace id: a slug is freed when its workspace is purged and may be
+ * chosen again, so a slug match alone says nothing about whose data a row
+ * holds (see "workspace matching" below).
  *
- * Both rules exist because of one bug. The platform scopes accounts per
+ * The first two rules exist because of one bug. The platform scopes accounts per
  * workspace (`@@unique([tenantId, email])`), so one address is a different
  * person — different password — in each workspace. Provisioning upserted the
  * local row on the address alone, merging them; the session then resolved to
@@ -30,7 +33,7 @@ vi.mock("@evoplatform/sdk-node", () => ({
 }));
 vi.mock("@/lib/prisma", () => ({
   prisma: {
-    tenant: { upsert: vi.fn() },
+    tenant: { findUnique: vi.fn(), create: vi.fn(), update: vi.fn() },
     user: { upsert: vi.fn() },
     membership: { findUnique: vi.fn(), create: vi.fn(), update: vi.fn() },
   },
@@ -51,9 +54,27 @@ const loginResult = (email: string, tenantSlug: string) =>
     _claims: { sub: "platform-user-1", email, tenant_slug: tenantSlug, roles: [] },
   }) as never;
 
+/** What the local Tenant table holds, by the unique key it is looked up on. */
+const tenantRows = (rows: {
+  byPlatformId?: Record<string, unknown>;
+  bySlug?: Record<string, unknown>;
+}) =>
+  vi.mocked(prisma.tenant.findUnique).mockImplementation(((args: {
+    where: { platformTenantId?: string; slug?: string };
+  }) =>
+    Promise.resolve(
+      (args.where.platformTenantId !== undefined
+        ? rows.byPlatformId?.[args.where.platformTenantId]
+        : rows.bySlug?.[args.where.slug ?? ""]) ?? null,
+    )) as never);
+
 beforeEach(() => {
   vi.clearAllMocks();
-  vi.mocked(prisma.tenant.upsert).mockResolvedValue({ id: "tenant-b" } as never);
+  // The usual case: this platform workspace has signed in before, so a local
+  // row already carries its id.
+  tenantRows({ byPlatformId: { "pt-1": { id: "tenant-b", platformTenantId: "pt-1" } } });
+  vi.mocked(prisma.tenant.update).mockResolvedValue({ id: "tenant-b" } as never);
+  vi.mocked(prisma.tenant.create).mockResolvedValue({ id: "tenant-new" } as never);
   vi.mocked(prisma.user.upsert).mockResolvedValue({ id: "local-1" } as never);
   vi.mocked(prisma.membership.findUnique).mockResolvedValue({ role: "MEMBER" } as never);
 });
@@ -63,6 +84,7 @@ describe("provisionFromPlatform", () => {
     verifyToken.mockResolvedValue({
       sub: "platform-user-1",
       email: "victim@othercorp.com",
+      tenant_id: "pt-1",
       tenant_slug: "attacker-co",
       roles: [],
     });
@@ -80,6 +102,7 @@ describe("provisionFromPlatform", () => {
     verifyToken.mockResolvedValue({
       sub: "platform-user-1",
       email: "a@b.test",
+      tenant_id: "pt-1",
       tenant_slug: "attacker-co",
       roles: [],
     });
@@ -108,6 +131,100 @@ describe("provisionFromPlatform", () => {
     expect(prisma.user.upsert).not.toHaveBeenCalled();
   });
 
+  // The slug is a label; the platform's workspace id is the identity. A slug
+  // is freed when its workspace is purged, and a later signup may choose it.
+  describe("workspace matching", () => {
+    const claims = (tenantId: string | null, slug = "acme") => ({
+      sub: "platform-user-1",
+      email: "a@b.test",
+      tenant_id: tenantId,
+      tenant_slug: slug,
+      roles: [],
+    });
+    const login = { accessToken: "t", user: { name: "A", tenant: { name: "Acme" } } } as never;
+
+    it("matches on the platform workspace id, whatever row holds the slug", async () => {
+      verifyToken.mockResolvedValue(claims("pt-1"));
+      tenantRows({
+        byPlatformId: { "pt-1": { id: "tenant-b", platformTenantId: "pt-1" } },
+        // Another workspace's row under the same slug must not even be read.
+        bySlug: { acme: { id: "tenant-other", platformTenantId: "pt-other" } },
+      });
+
+      const out = await provisionFromPlatform(login);
+
+      expect(out?.tenantId).toBe("tenant-b");
+      expect(prisma.tenant.findUnique).toHaveBeenCalledTimes(1);
+      expect(prisma.tenant.findUnique).toHaveBeenCalledWith({
+        where: { platformTenantId: "pt-1" },
+      });
+      expect(prisma.tenant.update).toHaveBeenCalledWith({
+        where: { id: "tenant-b" },
+        data: { name: "Acme" },
+      });
+      expect(prisma.tenant.create).not.toHaveBeenCalled();
+    });
+
+    it("creates the row with the platform id on a workspace's first sign-in", async () => {
+      verifyToken.mockResolvedValue(claims("pt-9"));
+      tenantRows({});
+
+      const out = await provisionFromPlatform(login);
+
+      expect(prisma.tenant.create).toHaveBeenCalledWith({
+        data: { slug: "acme", name: "Acme", platformTenantId: "pt-9" },
+      });
+      expect(prisma.tenant.update).not.toHaveBeenCalled();
+      expect(out?.tenantId).toBe("tenant-new");
+    });
+
+    it("stamps the id on a row made before the id was recorded", async () => {
+      verifyToken.mockResolvedValue(claims("pt-9"));
+      tenantRows({ bySlug: { acme: { id: "tenant-legacy", platformTenantId: null } } });
+      vi.mocked(prisma.tenant.update).mockResolvedValue({ id: "tenant-legacy" } as never);
+
+      const out = await provisionFromPlatform(login);
+
+      expect(prisma.tenant.update).toHaveBeenCalledWith({
+        where: { id: "tenant-legacy" },
+        data: { name: "Acme", platformTenantId: "pt-9" },
+      });
+      expect(prisma.tenant.create).not.toHaveBeenCalled();
+      expect(out?.tenantId).toBe("tenant-legacy");
+    });
+
+    // The regression. The row under this slug belongs to a different platform
+    // workspace, one that has since been purged, and its slug chosen again.
+    // Upserting on the slug handed that row, and its data, to the newcomer.
+    it("refuses a slug bound to a different platform workspace, and writes nothing", async () => {
+      verifyToken.mockResolvedValue(claims("pt-new"));
+      tenantRows({ bySlug: { acme: { id: "tenant-old", platformTenantId: "pt-old" } } });
+      const logged = vi.spyOn(console, "error").mockImplementation(() => {});
+
+      const out = await provisionFromPlatform(login);
+
+      expect(out).toBeNull();
+      expect(prisma.tenant.update).not.toHaveBeenCalled();
+      expect(prisma.tenant.create).not.toHaveBeenCalled();
+      expect(prisma.user.upsert).not.toHaveBeenCalled();
+      expect(prisma.membership.create).not.toHaveBeenCalled();
+      expect(prisma.membership.update).not.toHaveBeenCalled();
+      // One line for the operator, naming the slug and the row to look at.
+      expect(logged).toHaveBeenCalledTimes(1);
+      expect(logged.mock.calls[0]![0]).toContain('slug "acme"');
+      expect(logged.mock.calls[0]![0]).toContain("tenant-old");
+      logged.mockRestore();
+    });
+
+    it("refuses a token that carries a slug but no workspace id", async () => {
+      verifyToken.mockResolvedValue(claims(null));
+
+      expect(await provisionFromPlatform(login)).toBeNull();
+      expect(prisma.tenant.findUnique).not.toHaveBeenCalled();
+      expect(prisma.user.upsert).not.toHaveBeenCalled();
+    });
+  });
+
   // The platform owns roles in platform mode, so a demotion there has to reach
   // the app. Only ever RAISING the local role -- which is what "never
   // downgrade an OWNER" amounted to in practice -- meant revoking someone's
@@ -117,6 +234,7 @@ describe("provisionFromPlatform", () => {
       verifyToken.mockResolvedValue({
         sub: "platform-user-1",
         email: "a@b.test",
+        tenant_id: "pt-1",
         tenant_slug: "acme",
         roles: [],
       });
@@ -134,6 +252,7 @@ describe("provisionFromPlatform", () => {
       verifyToken.mockResolvedValue({
         sub: "platform-user-1",
         email: "a@b.test",
+        tenant_id: "pt-1",
         tenant_slug: "acme",
         roles: ["admin"],
       });
@@ -171,6 +290,7 @@ describe("provisionFromPlatform", () => {
       verifyToken.mockResolvedValue({
         sub: "platform-user-1",
         email: "a@b.test",
+        tenant_id: "pt-1",
         tenant_slug: "acme",
         roles: [],
       });
@@ -185,6 +305,7 @@ describe("provisionFromPlatform", () => {
       verifyToken.mockResolvedValue({
         sub: "platform-user-1",
         email: "a@b.test",
+        tenant_id: "pt-1",
         tenant_slug: "acme",
         roles: ["admin"],
       });
@@ -200,6 +321,7 @@ describe("provisionFromPlatform", () => {
       verifyToken.mockResolvedValue({
         sub: "platform-user-1",
         email: "a@b.test",
+        tenant_id: "pt-1",
         tenant_slug: "acme",
         roles: [],
       });
