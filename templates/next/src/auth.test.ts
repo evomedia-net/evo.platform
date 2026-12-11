@@ -11,6 +11,9 @@
  * the workspace that was actually authenticated against (not the user's
  * oldest membership), and a role change on the platform reaches an open
  * session within ROLE_REFRESH_MS rather than at cookie expiry.
+ *
+ * A third: in platform mode an open session ends when the platform says the
+ * member would no longer be admitted, and only then. No answer keeps it.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -39,6 +42,7 @@ vi.mock("@/lib/platform", () => ({
   getPlatform: vi.fn(),
   defaultWorkspace: vi.fn(() => undefined),
   provisionFromPlatform: vi.fn(),
+  platformMemberStanding: vi.fn(),
 }));
 
 import { prisma } from "@/lib/prisma";
@@ -47,6 +51,7 @@ import {
   defaultWorkspace,
   getPlatform,
   isPlatformMode,
+  platformMemberStanding,
   provisionFromPlatform,
 } from "@/lib/platform";
 import "@/auth";
@@ -286,6 +291,95 @@ describe("jwt callback", () => {
     const anon = { something: "else" };
     expect(await jwt()({ token: { ...anon } })).toEqual(anon);
     expect(prisma.membership.findUnique).not.toHaveBeenCalled();
+  });
+
+  // The local rows only know what the platform said at sign-in. These pin
+  // that an open session follows the platform's later decisions too.
+  describe("member standing, platform mode", () => {
+    const openSession = () => ({
+      uid: "u1",
+      tenantId: "t1",
+      role: "ADMIN",
+      roleCheckedAt: Date.now(),
+    });
+    const answer = (active: boolean) => ({ active, tenantAdmin: false, roles: ["admin"] });
+
+    beforeEach(() => {
+      vi.mocked(isPlatformMode).mockReturnValue(true);
+    });
+
+    it("asks about the session's own user and workspace, and keeps an active one", async () => {
+      vi.mocked(platformMemberStanding).mockResolvedValue(answer(true));
+      const token = openSession();
+
+      expect(await jwt()({ token: { ...token } })).toEqual(token);
+      expect(platformMemberStanding).toHaveBeenCalledWith("u1", "t1");
+    });
+
+    it("drops the scope when the platform says the member is not active", async () => {
+      vi.mocked(platformMemberStanding).mockResolvedValue(answer(false));
+
+      const token = await jwt()({ token: openSession() });
+
+      expect(token.tenantId).toBeNull();
+      expect(token.role).toBeNull();
+      // Nothing local says otherwise: the membership row is still there, and
+      // re-reading it must not hand the scope back.
+      expect(prisma.membership.findUnique).not.toHaveBeenCalled();
+    });
+
+    it("drops the scope even when the local role is due a refresh", async () => {
+      vi.mocked(platformMemberStanding).mockResolvedValue(answer(false));
+      vi.mocked(prisma.membership.findUnique).mockResolvedValue({
+        tenantId: "t1",
+        role: "ADMIN",
+      } as never);
+
+      const token = await jwt()({ token: { ...openSession(), roleCheckedAt: 0 } });
+
+      expect(token.tenantId).toBeNull();
+      expect(token.role).toBeNull();
+    });
+
+    it("keeps the session when there is no answer", async () => {
+      // null: platform unreachable, too old to have the route, or the local
+      // rows carry no platform ids. An outage must not sign everyone out.
+      vi.mocked(platformMemberStanding).mockResolvedValue(null);
+      const token = openSession();
+
+      expect(await jwt()({ token: { ...token } })).toEqual(token);
+    });
+
+    it("still re-resolves the local role for a member in good standing", async () => {
+      vi.mocked(platformMemberStanding).mockResolvedValue(answer(true));
+      vi.mocked(prisma.membership.findUnique).mockResolvedValue({
+        tenantId: "t1",
+        role: "MEMBER",
+      } as never);
+
+      const token = await jwt()({ token: { ...openSession(), roleCheckedAt: 0 } });
+
+      expect(token).toMatchObject({ tenantId: "t1", role: "MEMBER" });
+    });
+
+    it("does not ask at sign-in, or for a token with no scope", async () => {
+      vi.mocked(prisma.membership.findUnique).mockResolvedValue({
+        tenantId: "t1",
+        role: "MEMBER",
+      } as never);
+
+      await jwt()({ token: {}, user: { id: "u1", tenantId: "t1" } });
+      await jwt()({ token: { uid: "u1", tenantId: null, role: null } });
+      await jwt()({ token: { something: "else" } });
+
+      expect(platformMemberStanding).not.toHaveBeenCalled();
+    });
+  });
+
+  it("never asks the platform about standing in standalone mode", async () => {
+    const fresh = { uid: "u1", tenantId: "t1", role: "ADMIN", roleCheckedAt: Date.now() };
+    await jwt()({ token: { ...fresh } });
+    expect(platformMemberStanding).not.toHaveBeenCalled();
   });
 });
 

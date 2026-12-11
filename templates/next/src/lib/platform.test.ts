@@ -19,9 +19,10 @@
  * (the platform marks it verified on the admin's say-so), sign in with it,
  * and receive a session scoped to the victim's workspace.
  */
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const verifyToken = vi.fn();
+const getMemberStanding = vi.fn();
 
 vi.mock("server-only", () => ({}));
 // Mock the SDK, not the module under test: getPlatform() constructs this
@@ -29,13 +30,19 @@ vi.mock("server-only", () => ({}));
 vi.mock("@evoplatform/sdk-node", () => ({
   EvoPlatform: class {
     verifyToken = verifyToken;
+    getMemberStanding = getMemberStanding;
   },
 }));
 vi.mock("@/lib/prisma", () => ({
   prisma: {
     tenant: { findUnique: vi.fn(), create: vi.fn(), update: vi.fn() },
-    user: { upsert: vi.fn() },
-    membership: { findUnique: vi.fn(), create: vi.fn(), update: vi.fn() },
+    user: { upsert: vi.fn(), findUnique: vi.fn() },
+    membership: {
+      findUnique: vi.fn(),
+      create: vi.fn(),
+      update: vi.fn(),
+      updateMany: vi.fn(),
+    },
   },
 }));
 
@@ -43,7 +50,7 @@ vi.mock("@/lib/prisma", () => ({
 process.env.PLATFORM_URL = "https://platform.test";
 
 import { prisma } from "@/lib/prisma";
-import { provisionFromPlatform } from "@/lib/platform";
+import { platformMemberStanding, provisionFromPlatform } from "@/lib/platform";
 
 const loginResult = (email: string, tenantSlug: string) =>
   ({
@@ -332,6 +339,240 @@ describe("provisionFromPlatform", () => {
       const call = vi.mocked(prisma.user.upsert).mock.calls[0]![0];
       expect(call.update).toEqual({ email: "a@b.test", name: undefined });
       expect(call.create).toMatchObject({ name: null });
+    });
+  });
+});
+
+/**
+ * An open session is only as current as the last thing the platform said.
+ * These pin what is asked, that only an explicit "not active" can end a
+ * session, and that the answer is remembered so auth() does not turn into a
+ * platform call per request.
+ */
+describe("platformMemberStanding", () => {
+  const FIVE_MINUTES = 5 * 60_000;
+  const active = (roles: string[] = []) => ({ active: true, tenantAdmin: false, roles });
+  const inactive = { active: false, tenantAdmin: false, roles: [] };
+
+  // Answers are remembered per local (user, workspace) for the life of the
+  // module, so every test asks about a pair no other test has touched.
+  let n = 0;
+  const pair = () => [`standing-user-${++n}`, `standing-tenant-${n}`] as const;
+
+  beforeEach(() => {
+    vi.mocked(prisma.user.findUnique).mockResolvedValue({ platformUserId: "pu-1" } as never);
+    vi.mocked(prisma.tenant.findUnique).mockResolvedValue({ platformTenantId: "pt-1" } as never);
+    vi.mocked(prisma.membership.updateMany).mockResolvedValue({ count: 0 } as never);
+    getMemberStanding.mockResolvedValue(active());
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+  });
+
+  it("asks about the platform's ids, which are not the local ones", async () => {
+    const [userId, tenantId] = pair();
+
+    expect(await platformMemberStanding(userId, tenantId)).toEqual(active());
+
+    expect(prisma.user.findUnique).toHaveBeenCalledWith({
+      where: { id: userId },
+      select: { platformUserId: true },
+    });
+    expect(prisma.tenant.findUnique).toHaveBeenCalledWith({
+      where: { id: tenantId },
+      select: { platformTenantId: true },
+    });
+    expect(getMemberStanding).toHaveBeenCalledWith({ tenantId: "pt-1", userId: "pu-1" });
+  });
+
+  it("passes on a 'not active' answer as it came", async () => {
+    getMemberStanding.mockResolvedValue(inactive);
+    expect(await platformMemberStanding(...pair())).toEqual(inactive);
+  });
+
+  it("has no answer, and asks nothing, when a local row carries no platform id", async () => {
+    vi.mocked(prisma.user.findUnique).mockResolvedValueOnce({ platformUserId: null } as never);
+    expect(await platformMemberStanding(...pair())).toBeNull();
+
+    vi.mocked(prisma.tenant.findUnique).mockResolvedValueOnce({
+      platformTenantId: null,
+    } as never);
+    expect(await platformMemberStanding(...pair())).toBeNull();
+
+    vi.mocked(prisma.user.findUnique).mockResolvedValueOnce(null as never);
+    vi.mocked(prisma.tenant.findUnique).mockResolvedValueOnce(null as never);
+    expect(await platformMemberStanding(...pair())).toBeNull();
+
+    expect(getMemberStanding).not.toHaveBeenCalled();
+  });
+
+  it("has no answer when the platform errors, such as one too old to have the route", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    getMemberStanding.mockRejectedValue(Object.assign(new Error("Not Found"), { status: 404 }));
+
+    expect(await platformMemberStanding(...pair())).toBeNull();
+    expect(warn).toHaveBeenCalledTimes(1);
+    expect(prisma.membership.updateMany).not.toHaveBeenCalled();
+  });
+
+  it("gives up on a platform that does not answer in time", async () => {
+    vi.useFakeTimers();
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    getMemberStanding.mockReturnValue(new Promise(() => {}));
+
+    const pending = platformMemberStanding(...pair());
+    await vi.advanceTimersByTimeAsync(0);
+    await vi.advanceTimersByTimeAsync(3_000);
+
+    expect(await pending).toBeNull();
+    expect(warn).toHaveBeenCalledTimes(1);
+  });
+
+  it("leaves no timer behind once the platform has answered", async () => {
+    vi.useFakeTimers();
+    await platformMemberStanding(...pair());
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("remembers an answer for five minutes, then asks again", async () => {
+    vi.useFakeTimers();
+    const [userId, tenantId] = pair();
+
+    await platformMemberStanding(userId, tenantId);
+    vi.advanceTimersByTime(FIVE_MINUTES);
+    expect(await platformMemberStanding(userId, tenantId)).toEqual(active());
+    expect(getMemberStanding).toHaveBeenCalledTimes(1);
+    expect(prisma.user.findUnique).toHaveBeenCalledTimes(1);
+
+    vi.advanceTimersByTime(1);
+    getMemberStanding.mockResolvedValue(inactive);
+    expect(await platformMemberStanding(userId, tenantId)).toEqual(inactive);
+    expect(getMemberStanding).toHaveBeenCalledTimes(2);
+  });
+
+  // Otherwise a session the platform has ended could be kept alive by asking
+  // again until one request happened to fail.
+  it("holds a 'not active' answer through a later outage", async () => {
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    const [userId, tenantId] = pair();
+    getMemberStanding.mockResolvedValue(inactive);
+    await platformMemberStanding(userId, tenantId);
+
+    getMemberStanding.mockRejectedValue(new Error("down"));
+    expect(await platformMemberStanding(userId, tenantId)).toEqual(inactive);
+    expect(getMemberStanding).toHaveBeenCalledTimes(1);
+  });
+
+  it("remembers 'no answer' too, so an outage is not retried on every request", async () => {
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    const [userId, tenantId] = pair();
+    getMemberStanding.mockRejectedValue(new Error("down"));
+
+    expect(await platformMemberStanding(userId, tenantId)).toBeNull();
+    expect(await platformMemberStanding(userId, tenantId)).toBeNull();
+    expect(getMemberStanding).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps remembered answers apart per user and per workspace", async () => {
+    const [userId, tenantId] = pair();
+    const [otherUser, otherTenant] = pair();
+    getMemberStanding.mockResolvedValueOnce(inactive);
+    await platformMemberStanding(userId, tenantId);
+
+    expect(await platformMemberStanding(otherUser, tenantId)).toEqual(active());
+    expect(await platformMemberStanding(userId, otherTenant)).toEqual(active());
+    expect(await platformMemberStanding(userId, tenantId)).toEqual(inactive);
+  });
+
+  it("keeps fresh answers when old ones are swept", async () => {
+    vi.useFakeTimers();
+    vi.mocked(prisma.user.findUnique).mockResolvedValue(null as never);
+    for (let i = 0; i < 5_000; i++) await platformMemberStanding(...pair());
+    vi.advanceTimersByTime(FIVE_MINUTES + 1);
+
+    vi.mocked(prisma.user.findUnique).mockResolvedValue({ platformUserId: "pu-1" } as never);
+    const [userId, tenantId] = pair();
+    await platformMemberStanding(userId, tenantId);
+    await platformMemberStanding(...pair());
+
+    expect(await platformMemberStanding(userId, tenantId)).toEqual(active());
+    expect(getMemberStanding).toHaveBeenCalledTimes(2);
+  });
+
+  // The platform owns ADMIN and MEMBER between sign-ins as well as at them.
+  describe("role", () => {
+    it("lowers a local ADMIN when the platform no longer grants admin", async () => {
+      const [userId, tenantId] = pair();
+      await platformMemberStanding(userId, tenantId);
+      expect(prisma.membership.updateMany).toHaveBeenCalledWith({
+        where: { userId, tenantId, role: { notIn: ["OWNER", "MEMBER"] } },
+        data: { role: "MEMBER" },
+      });
+    });
+
+    it("raises a local MEMBER when the platform grants admin, and leaves OWNER alone", async () => {
+      getMemberStanding.mockResolvedValue(active(["admin"]));
+      const [userId, tenantId] = pair();
+      await platformMemberStanding(userId, tenantId);
+      expect(prisma.membership.updateMany).toHaveBeenCalledWith({
+        where: { userId, tenantId, role: { notIn: ["OWNER", "ADMIN"] } },
+        data: { role: "ADMIN" },
+      });
+    });
+
+    it("writes once per answer, not once per request", async () => {
+      const [userId, tenantId] = pair();
+      await platformMemberStanding(userId, tenantId);
+      await platformMemberStanding(userId, tenantId);
+      expect(prisma.membership.updateMany).toHaveBeenCalledTimes(1);
+    });
+
+    it("writes nothing for a member who is not active", async () => {
+      getMemberStanding.mockResolvedValue({ ...inactive, roles: ["admin"] });
+      await platformMemberStanding(...pair());
+      expect(prisma.membership.updateMany).not.toHaveBeenCalled();
+    });
+  });
+
+  // A sign-in is the platform admitting the member, a moment ago.
+  describe("after a sign-in", () => {
+    const signIn = async (localUserId: string) => {
+      vi.mocked(prisma.user.upsert).mockResolvedValue({ id: localUserId } as never);
+      tenantRows({ byPlatformId: { "pt-1": { id: "tenant-b", platformTenantId: "pt-1" } } });
+      verifyToken.mockResolvedValue({
+        sub: "platform-user-1",
+        email: "a@b.test",
+        tenant_id: "pt-1",
+        tenant_slug: "acme",
+        tenant_admin: true,
+        roles: ["admin"],
+      });
+      await provisionFromPlatform(loginResult("a@b.test", "acme"));
+    };
+
+    it("does not ask again about a member the platform has just admitted", async () => {
+      const [userId] = pair();
+      await signIn(userId);
+
+      expect(await platformMemberStanding(userId, "tenant-b")).toEqual({
+        active: true,
+        tenantAdmin: true,
+        roles: ["admin"],
+      });
+      expect(getMemberStanding).not.toHaveBeenCalled();
+    });
+
+    it("replaces a remembered 'not active', so a reactivated member can get back in", async () => {
+      const [userId] = pair();
+      getMemberStanding.mockResolvedValue(inactive);
+      expect(await platformMemberStanding(userId, "tenant-b")).toEqual(inactive);
+
+      await signIn(userId);
+
+      expect(await platformMemberStanding(userId, "tenant-b")).toMatchObject({ active: true });
+      expect(getMemberStanding).toHaveBeenCalledTimes(1);
     });
   });
 });

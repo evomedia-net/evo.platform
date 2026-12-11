@@ -55,7 +55,10 @@ platform shipping UI for it.
    the app's own session machinery keep working unchanged.
 4. Every later request verifies the signature against cached JWKS. **After login the app
    does not need the platform to be reachable**; a ~15-minute access token plus a refresh
-   token means an outage is invisible to signed-in users.
+   token means an outage is invisible to signed-in users. An app whose own session
+   outlives those tokens can ask whether the member would still be admitted
+   (`sdk.getMemberStanding()`), so a member deactivated on the platform does not keep
+   working in the app; only an explicit "not active" ends a session, never a missing answer.
 5. The app never touches the platform database; the platform never touches app databases.
 6. Cross-cutting calls go through the SDK: `sendEmail()` resolves the tenant's SMTP config,
    `getBrand()` returns the app's brand record, audit events are pushed via the API.

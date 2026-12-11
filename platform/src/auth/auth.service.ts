@@ -169,6 +169,50 @@ export class AuthService {
   }
 
   /**
+   * Whether a member the calling app already holds a session for would still
+   * be admitted right now, and with what authority.
+   *
+   * An app's own session outlives the access token it was created from, so
+   * without this a member deactivated here, or a workspace suspended here,
+   * keeps working in the app until that session expires. The app asks on an
+   * interval and ends the session on `active: false`.
+   *
+   * `active` is the login door, checked without a password: the same tenant
+   * and app gates login and refresh apply, a member row in THAT tenant that
+   * is not deactivated, and a proven mailbox. The gates run before the member
+   * is looked up, so an app learns nothing about a workspace it has no
+   * relationship with. Every refusal is the same soft answer, as entitlement
+   * does, so the reason is not the caller's to learn and "not active" is
+   * never mistaken for a platform error.
+   */
+  async memberStanding(
+    tenantId: string,
+    userId: string,
+    app: { clientId: string },
+  ): Promise<{ active: boolean; tenantAdmin: boolean; roles: string[] }> {
+    const inactive = { active: false, tenantAdmin: false, roles: [] };
+    const tenant = await this.prisma.tenant.findUnique({ where: { id: tenantId } });
+    if (!tenant) return inactive;
+    try {
+      this.assertTenantUsable(tenant);
+      await this.assertAppEnabled(tenant, app.clientId);
+    } catch (err) {
+      if (err instanceof ForbiddenException) return inactive;
+      throw err;
+    }
+    const user = await this.prisma.user.findFirst({
+      where: { id: userId, tenantId: tenant.id, deletedAt: null },
+      include: { roles: { include: { role: { include: { app: true } } } } },
+    });
+    if (!user || !user.emailVerifiedAt) return inactive;
+    return {
+      active: true,
+      tenantAdmin: user.isTenantAdmin,
+      roles: this.rolesForApp(user, app.clientId),
+    };
+  }
+
+  /**
    * App-enablement gate: a session scoped to an app (clientId) requires an
    * enabled AppTenant row for the user's tenant. Platform-level logins (no
    * tenant) and tenant logins without an app scope are not gated here —

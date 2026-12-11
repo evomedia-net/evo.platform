@@ -90,6 +90,32 @@ await platform.pushEvent({ action: 'thing.created', tenantId, detail });
 
 Pushed events are stored under the app's registry name (`my-app.thing.created`), so an app event can never read as one of the platform's own, and `tenantId` must be a workspace the app is enabled for.
 
+## Member standing (client credentials)
+
+Your app's own session outlives the access token it was created from. Without a
+check, a member deactivated on the platform, or a workspace suspended there, keeps
+working in your app until that session ends.
+
+```ts
+const standing = await platform.getMemberStanding({
+  tenantId: claims.tenant_id,   // the workspace the session was signed into
+  userId: claims.sub,           // the platform's user id
+});
+// { active, tenantAdmin, roles }
+if (!standing.active) endTheSession();
+```
+
+`active` is the login door asked without a password: the member is in that workspace
+and not deactivated, the workspace is usable, and your app is enabled for it. Every
+refusal is the same `active: false`, with no reason, and a workspace your app is not
+enabled for answers the same way. `tenantAdmin` and `roles` are the member's current
+authority on your app, so a demotion can be applied without a new sign-in.
+
+Ask on an interval per open session (a few minutes is plenty), not per request: each
+call verifies your client secret. **Only `active: false` ends a session.** A thrown
+error (the platform unreachable, or a `PlatformError` with status 404 from a platform
+older than this route) is no answer; keep the session and ask again later.
+
 ## Billing (client credentials)
 
 ```ts

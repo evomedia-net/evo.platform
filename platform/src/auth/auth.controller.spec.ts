@@ -9,7 +9,7 @@
 // for good, bad, and absent tokens. The delegation sounds too trivial to
 // test until a route is quietly rewired to the wrong flow.
 
-import { AuthController, JwksController } from './auth.controller';
+import { AuthController, JwksController, MembersController } from './auth.controller';
 
 const auth = {
   login: jest.fn().mockResolvedValue({ accessToken: 'a' }),
@@ -126,6 +126,22 @@ describe('the emailed reset landing page', () => {
     await ctrl.resetPage(GOOD_SHAPE, res);
     expect(flows.productForResetToken).toHaveBeenCalledWith(GOOD_SHAPE);
     expect(res.sent).toContain('evo.demo');
+  });
+});
+
+describe('MembersController', () => {
+  it('standing asks AuthService as the app ClientGuard authenticated', async () => {
+    const svc = {
+      memberStanding: jest.fn().mockResolvedValue({ active: true, tenantAdmin: false, roles: [] }),
+    };
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const members = new MembersController(svc as any);
+    const clientApp = { id: 'a1', clientId: 'app_demo' };
+    const out = await members.standing({ tenantId: 't1', userId: 'u1' }, { clientApp });
+    // The app comes from the guard, never from the query: a caller cannot
+    // ask as another app by naming it.
+    expect(svc.memberStanding).toHaveBeenCalledWith('t1', 'u1', clientApp);
+    expect(out).toEqual({ active: true, tenantAdmin: false, roles: [] });
   });
 });
 

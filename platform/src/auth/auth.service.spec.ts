@@ -275,6 +275,128 @@ describe('AuthService.refresh tenant gate', () => {
   });
 });
 
+// An app's own session outlives the access token it was made from. Before
+// this an app had nothing to ask, so a member deactivated on the platform, or
+// a workspace suspended there, kept working in the app until that session
+// expired. The answer must be the login door, and must say nothing about a
+// workspace the calling app has no relationship with.
+describe('AuthService.memberStanding', () => {
+  const keys = new KeysService();
+  const audit = { record: jest.fn().mockResolvedValue(undefined) };
+  const app = { clientId: 'app_demo' };
+  const tenant = { id: 't1', slug: 'acme', status: 'ACTIVE', graceUntil: null, deletedAt: null };
+  const member = {
+    id: 'u1',
+    tenantId: 't1',
+    isTenantAdmin: true,
+    emailVerifiedAt: new Date('2026-01-01'),
+    deletedAt: null,
+    roles: [
+      { role: { name: 'admin', app: { clientId: 'app_demo' } } },
+      { role: { name: 'auditor', app: { clientId: 'app_other' } } },
+    ],
+  };
+  const access = { tenantId: 't1', appId: 'a1', status: 'ACTIVE', trialEndsAt: null, graceUntil: null };
+  const INACTIVE = { active: false, tenantAdmin: false, roles: [] };
+
+  let prisma: {
+    tenant: { findUnique: jest.Mock };
+    user: { findFirst: jest.Mock };
+    app: { findFirst: jest.Mock };
+    appTenant: { findUnique: jest.Mock };
+  };
+  let svc: AuthService;
+
+  beforeEach(() => {
+    prisma = {
+      tenant: { findUnique: jest.fn().mockResolvedValue(tenant) },
+      user: { findFirst: jest.fn().mockResolvedValue(member) },
+      app: { findFirst: jest.fn().mockResolvedValue({ id: 'a1', clientId: 'app_demo' }) },
+      appTenant: { findUnique: jest.fn().mockResolvedValue(access) },
+    };
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    svc = new AuthService(prisma as any, keys, audit as any);
+  });
+
+  it("answers active, with the admin flag and only the calling app's roles", async () => {
+    expect(await svc.memberStanding('t1', 'u1', app)).toEqual({
+      active: true,
+      tenantAdmin: true,
+      roles: ['admin'],
+    });
+    // The member is looked up inside the named workspace, never by id alone:
+    // a user id from one workspace must not answer for another.
+    expect(prisma.user.findFirst).toHaveBeenCalledWith(
+      expect.objectContaining({ where: { id: 'u1', tenantId: 't1', deletedAt: null } }),
+    );
+  });
+
+  it('answers not active for a deactivated or unknown member', async () => {
+    // deletedAt is in the query, so a deactivated member simply is not found.
+    prisma.user.findFirst.mockResolvedValue(null);
+    expect(await svc.memberStanding('t1', 'u1', app)).toEqual(INACTIVE);
+  });
+
+  it('answers not active while the mailbox is unproven, as login does', async () => {
+    prisma.user.findFirst.mockResolvedValue({ ...member, emailVerifiedAt: null });
+    expect(await svc.memberStanding('t1', 'u1', app)).toEqual(INACTIVE);
+  });
+
+  const unusableTenants: [string, Record<string, unknown>][] = [
+    ['suspended', { status: 'SUSPENDED' }],
+    ['soft-deleted', { deletedAt: new Date() }],
+    ['past its billing grace', { status: 'PAST_DUE', graceUntil: new Date(Date.now() - 1000) }],
+  ];
+  it.each(unusableTenants)('answers not active for a %s workspace', async (_label, patch) => {
+    prisma.tenant.findUnique.mockResolvedValue({ ...tenant, ...patch });
+    expect(await svc.memberStanding('t1', 'u1', app)).toEqual(INACTIVE);
+  });
+
+  it('stays active while the billing grace window is open', async () => {
+    prisma.tenant.findUnique.mockResolvedValue({
+      ...tenant,
+      status: 'PAST_DUE',
+      graceUntil: new Date(Date.now() + 86_400_000),
+    });
+    expect((await svc.memberStanding('t1', 'u1', app)).active).toBe(true);
+  });
+
+  const closedAccess: [string, Record<string, unknown>][] = [
+    ['is suspended', { status: 'SUSPENDED' }],
+    ['trial has ended', { status: 'TRIAL', trialEndsAt: new Date(Date.now() - 1000) }],
+    ['grace has expired', { status: 'PAST_DUE', graceUntil: new Date(Date.now() - 1000) }],
+  ];
+  it.each(closedAccess)('answers not active when the app access %s', async (_label, patch) => {
+    prisma.appTenant.findUnique.mockResolvedValue({ ...access, ...patch });
+    expect(await svc.memberStanding('t1', 'u1', app)).toEqual(INACTIVE);
+  });
+
+  // The cross-app case. The member exists and is in good standing, but the
+  // calling app has no AppTenant row for that workspace. It gets the same
+  // soft answer as an unknown workspace, and the member is never read.
+  it('tells an app nothing about a workspace it has no relationship with', async () => {
+    prisma.appTenant.findUnique.mockResolvedValue(null);
+    expect(await svc.memberStanding('t1', 'u1', app)).toEqual(INACTIVE);
+    expect(prisma.user.findFirst).not.toHaveBeenCalled();
+    expect(prisma.appTenant.findUnique).toHaveBeenCalledWith({
+      where: { tenantId_appId: { tenantId: 't1', appId: 'a1' } },
+    });
+  });
+
+  it('answers not active for an unknown workspace without reading the member', async () => {
+    prisma.tenant.findUnique.mockResolvedValue(null);
+    expect(await svc.memberStanding('nope', 'u1', app)).toEqual(INACTIVE);
+    expect(prisma.user.findFirst).not.toHaveBeenCalled();
+  });
+
+  // "Not active" ends sessions in the calling app, so only a real refusal may
+  // produce it. A database failure must surface as an error instead.
+  it('lets a failure through rather than reporting it as not active', async () => {
+    prisma.appTenant.findUnique.mockRejectedValue(new Error('db down'));
+    await expect(svc.memberStanding('t1', 'u1', app)).rejects.toThrow('db down');
+  });
+});
+
 describe('AuthService.refresh reuse detection', () => {
   const keys = new KeysService();
   const audit = { record: jest.fn().mockResolvedValue(undefined) };

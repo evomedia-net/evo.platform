@@ -72,6 +72,11 @@ that app, and only that app:
   under the app's own name (`my-app.thing.created`), so an app event can never
   read as one of the platform's own (`/events`).
 - Read the app's own brand record (`/brand`).
+- Ask whether one member of a workspace the app is enabled for would still be
+  admitted, and with which of the app's own roles. The caller must already
+  hold both ids, the answer names no one, and a workspace the app is not
+  enabled for reads the same as a member who does not exist
+  (`/members/standing`).
 
 Client credentials do not reach another app's workspaces, cannot mint a user
 session, and read nothing under `/admin/*`. A report that an app can do one of

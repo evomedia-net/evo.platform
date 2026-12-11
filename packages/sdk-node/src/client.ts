@@ -16,6 +16,7 @@ import {
   EvoPlatformOptions,
   LoginParams,
   LoginResult,
+  MemberStanding,
   PasskeyInfo,
   PasskeyLoginOptionsResult,
   PasskeyRegisterOptionsResult,
@@ -307,6 +308,29 @@ export class EvoPlatform {
       undefined,
       this.clientHeaders(),
     );
+  }
+
+  /**
+   * Whether a member this app holds a session for would still be admitted
+   * right now, and their current authority on THIS app.
+   *
+   * An app's own session outlives the access token it was created from, so a
+   * member deactivated on the platform, or a workspace suspended there, keeps
+   * working in the app until that session ends unless the app asks. Call it
+   * on an interval for each open session (`userId` is the token's `sub`,
+   * `tenantId` its `tenant_id`) and end the session on `active: false`.
+   *
+   * **`active: false` is an answer; a thrown error is not.** Every refusal
+   * (deactivated, suspended, app not enabled, unknown ids) is the same
+   * `active: false`. An unreachable platform, or one too old to have this
+   * route (a `PlatformError` with status 404), throws. Treat a throw as "no
+   * answer" and keep the session, or a platform outage signs everyone out.
+   */
+  getMemberStanding(params: { tenantId: string; userId: string }): Promise<MemberStanding> {
+    const query =
+      `tenantId=${encodeURIComponent(params.tenantId)}` +
+      `&userId=${encodeURIComponent(params.userId)}`;
+    return this.request('GET', `/members/standing?${query}`, undefined, this.clientHeaders());
   }
 
   /** What this app sells, cheapest first — enough to render a pricing table

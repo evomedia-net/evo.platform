@@ -47,6 +47,21 @@ Rows from before the column carry no id until their workspace next signs in. If 
 workspace was purged on the platform before that, stamp or retire its local row by hand
 rather than leave it for the slug's next owner to claim.
 
+An open session follows the platform, not only the sign-in. The local rows record
+what the platform said when the member signed in. So that a member deactivated on the
+platform, or a workspace suspended there, does not keep a working session until the
+cookie expires, the app asks the platform whether the member would still be admitted
+(GET /members/standing, with the app's client credentials) and drops the session's
+workspace scope on a "not active" answer. The same answer carries the member's current
+role, which is applied to the local membership as at sign-in (OWNER is left alone).
+
+The answer is remembered per member for five minutes in the server process
+(STANDING_TTL_MS in src/lib/platform.ts), which is the longest an ended membership
+stays usable. Only an explicit "not active" ends a session. If the platform is
+unreachable, slow, or too old to have the route, the session carries on and the server
+logs a line starting [platform] member standing. "Not active" is everything a fresh
+sign-in would be refused for, including an app trial that has ended.
+
 Offline-first sync (the flagship)
 ---------------------------------
 

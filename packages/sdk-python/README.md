@@ -61,6 +61,33 @@ Email verification, password reset, passkeys (WebAuthn), tenant member and
 invite management all mirror sdk-node — same endpoints, snake_case
 parameters, camelCase on the wire.
 
+## Member standing (client credentials)
+
+Your app's own session outlives the access token it was created from. Without a
+check, a member deactivated on the platform, or a workspace suspended there, keeps
+working in your app until that session ends.
+
+```python
+standing = platform.get_member_standing(
+    tenant_id=claims["tenant_id"],  # the workspace the session was signed into
+    user_id=claims["sub"],          # the platform's user id
+)
+# {"active", "tenantAdmin", "roles"}
+if not standing["active"]:
+    end_the_session()
+```
+
+`active` is the login door asked without a password: the member is in that workspace
+and not deactivated, the workspace is usable, and your app is enabled for it. Every
+refusal is the same `active: False`, with no reason, and a workspace your app is not
+enabled for answers the same way. `tenantAdmin` and `roles` are the member's current
+authority on your app, so a demotion can be applied without a new sign-in.
+
+Ask on an interval per open session (a few minutes is plenty), not per request: each
+call verifies your client secret. **Only `active: False` ends a session.** A raised
+`PlatformError` (status 0 or 504 when the platform cannot be reached, 404 from a
+platform older than this route) is no answer; keep the session and ask again later.
+
 ## Billing (client credentials)
 
 ```python

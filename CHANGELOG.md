@@ -8,6 +8,10 @@ and the release moves them under its version.
 
 ## Unreleased
 
+### Added
+
+- **auth:** an app can ask whether a member it holds a session for would still be admitted. An app's own session outlives the platform tokens it was made from, so a member deactivated on the platform, or a workspace suspended there, kept working in the app until its cookie expired. `GET /members/standing`, authenticated by client credentials, answers `{ active, tenantAdmin, roles }` for one member of one workspace, using the same gates as login and refresh; every refusal is the same "not active", and a workspace the calling app is not enabled for is refused before the member is read. The SDKs gain `getMemberStanding` (Node) and `get_member_standing` (Python). The Next.js template asks at most once per member per five minutes, drops the session's workspace on "not active", keeps it when the platform gives no answer, and applies the member's current role ([#364](https://github.com/evomedia-net/evo.platform/pull/364))
+
 ### Fixed
 
 - **template:** a platform sign-in is matched to its local workspace on the platform's workspace id, not the slug. The platform frees a slug when a workspace is purged and a later signup can choose it, so the new workspace's first sign-in was bound to the row, and the data, the old one left behind. The local Tenant now records `platformTenantId` (nullable and unique, with a migration). The slug is used only to create the row on a first sign-in or to stamp a row made before the column existed. A slug already bound to a different platform workspace is refused, nothing is written, and one server log line tells the operator why. Apps already generated from the template need the same change applied by hand ([#363](https://github.com/evomedia-net/evo.platform/pull/363))

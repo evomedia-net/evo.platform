@@ -286,6 +286,62 @@ describe('EvoPlatform.getEntitlement', () => {
   });
 });
 
+describe('EvoPlatform.getMemberStanding', () => {
+  const withCredentials = (fetchFn: FetchMock) =>
+    new EvoPlatform({
+      platformUrl: 'http://platform.test',
+      clientId: 'app_x',
+      clientSecret: 'sec',
+      fetchFn,
+    });
+
+  it('is a GET with client credentials, both ids encoded, and no body', async () => {
+    const fetchFn = makeFetch({
+      '/members/standing': (init) =>
+        init?.body === undefined && (init?.method ?? 'GET') === 'GET'
+          ? fakeResponse(200, { active: true, tenantAdmin: false, roles: ['admin'] })
+          : fakeResponse(500, { message: 'standing must be a bodyless GET' }),
+    });
+    const out = await withCredentials(fetchFn).getMemberStanding({
+      tenantId: 't 1/x',
+      userId: 'u&tenantId=other',
+    });
+    expect(out).toEqual({ active: true, tenantAdmin: false, roles: ['admin'] });
+    const [url, init] = fetchFn.mock.calls[0];
+    const sent = new URL(String(url)).searchParams;
+    // Encoded, not interpolated raw: an id must not be able to add or
+    // override a parameter, or make a path.
+    expect(sent.getAll('tenantId')).toEqual(['t 1/x']);
+    expect(sent.getAll('userId')).toEqual(['u&tenantId=other']);
+    expect((init?.headers as Record<string, string>)['x-client-id']).toBe('app_x');
+    expect((init?.headers as Record<string, string>)['x-client-secret']).toBe('sec');
+  });
+
+  it('returns "not active" as an answer, not an error', async () => {
+    const fetchFn = makeFetch({
+      '/members/standing': () =>
+        fakeResponse(200, { active: false, tenantAdmin: false, roles: [] }),
+    });
+    await expect(
+      withCredentials(fetchFn).getMemberStanding({ tenantId: 't1', userId: 'u1' }),
+    ).resolves.toEqual({ active: false, tenantAdmin: false, roles: [] });
+  });
+
+  // A platform from before this route answers 404. That must reach the
+  // caller as a throw it can tell from "not active", or an app talking to an
+  // older platform would sign everyone out.
+  it('throws PlatformError(404) when the platform has no such route', async () => {
+    const out = withCredentials(makeFetch({})).getMemberStanding({ tenantId: 't1', userId: 'u1' });
+    await expect(out).rejects.toBeInstanceOf(PlatformError);
+    await expect(out).rejects.toMatchObject({ status: 404 });
+  });
+
+  it('refuses to run without client credentials', () => {
+    const platform = new EvoPlatform({ platformUrl: 'http://platform.test', fetchFn: makeFetch({}) });
+    expect(() => platform.getMemberStanding({ tenantId: 't1', userId: 'u1' })).toThrow(ConfigError);
+  });
+});
+
 // An unknown kid used to force a JWKS fetch on every token, and the JWKS
 // endpoint is deliberately unthrottled: forged tokens against any app became
 // requests against the platform, one for one (#162).

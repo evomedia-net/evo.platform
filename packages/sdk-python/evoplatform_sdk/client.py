@@ -324,6 +324,31 @@ class EvoPlatform:
             self._client_headers(),
         )
 
+    def get_member_standing(self, *, tenant_id: str, user_id: str) -> dict[str, Any]:
+        """Whether a member this app holds a session for would still be
+        admitted right now: ``{"active", "tenantAdmin", "roles"}``.
+
+        An app's own session outlives the access token it was created from,
+        so a member deactivated on the platform, or a workspace suspended
+        there, keeps working in the app until that session ends unless the
+        app asks. Call it on an interval for each open session (``user_id``
+        is the token's ``sub``, ``tenant_id`` its ``tenant_id``) and end the
+        session on ``active: False``.
+
+        ``active: False`` is an answer; a raised error is not. Every refusal
+        (deactivated, suspended, app not enabled, unknown ids) is the same
+        ``active: False``. An unreachable platform (``PlatformError`` status
+        0 or 504), or one too old to have this route (status 404), raises.
+        Treat a raise as "no answer" and keep the session, or a platform
+        outage signs everyone out."""
+        return self._request(
+            "GET",
+            "/members/standing"
+            f"?tenantId={quote(tenant_id, safe='')}&userId={quote(user_id, safe='')}",
+            None,
+            self._client_headers(),
+        )
+
     def list_prices(self) -> list[dict[str, Any]]:
         """What this app sells, cheapest first - enough to render a pricing
         table without holding any Stripe ids in your own code."""
