@@ -143,6 +143,49 @@ def test_a_missing_platform_url_fails_at_construction():
         EvoPlatform("")
 
 
+def test_member_standing_is_a_get_with_both_ids_in_the_query():
+    cap = Capture(respond={"active": True, "tenantAdmin": False, "roles": ["admin"]})
+    out = platform(cap, client_secret="sec").get_member_standing(
+        tenant_id="t 1/x", user_id="u&tenantId=other"
+    )
+    assert out == {"active": True, "tenantAdmin": False, "roles": ["admin"]}
+    assert cap.last.method == "GET"
+    assert cap.last.url.path == "/members/standing"
+    # Encoded, not interpolated raw: an id must not be able to add or
+    # override a parameter, or make a path.
+    assert cap.last.url.params.get_list("tenantId") == ["t 1/x"]
+    assert cap.last.url.params.get_list("userId") == ["u&tenantId=other"]
+    assert cap.last.headers["x-client-id"] == "app_sp"
+    assert cap.last.headers["x-client-secret"] == "sec"
+    assert not cap.last.content  # a GET carries no body
+
+
+def test_member_standing_not_active_is_an_answer_not_an_error():
+    cap = Capture(respond={"active": False, "tenantAdmin": False, "roles": []})
+    out = platform(cap, client_secret="sec").get_member_standing(
+        tenant_id="t1", user_id="u1"
+    )
+    assert out["active"] is False
+
+
+def test_member_standing_raises_404_from_a_platform_without_the_route():
+    # An older platform has no such route. That must be told apart from "not
+    # active", or an app talking to one would sign everyone out.
+    cap = Capture(respond={"message": "Cannot GET /members/standing"}, status=404)
+    with pytest.raises(PlatformError) as exc:
+        platform(cap, client_secret="sec").get_member_standing(
+            tenant_id="t1", user_id="u1"
+        )
+    assert exc.value.status == 404
+
+
+def test_member_standing_refuses_to_run_without_credentials():
+    cap = Capture()
+    with pytest.raises(ConfigError):
+        platform(cap).get_member_standing(tenant_id="t1", user_id="u1")
+    assert cap.requests == []  # refused before anything was sent
+
+
 def test_entitlement_is_a_get_with_the_tenant_in_the_query():
     cap = Capture(respond={"enabled": True, "status": "TRIAL", "daysLeft": 5})
     out = platform(cap, client_secret="sec").get_entitlement(tenant_id="t 1/x")

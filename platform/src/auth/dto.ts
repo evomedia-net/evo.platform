@@ -39,6 +39,17 @@ export class RefreshDto {
   refreshToken!: string;
 }
 
+/** GET /members/standing: which member of which workspace the app asks about. */
+export class MemberStandingQueryDto {
+  @IsString()
+  @MinLength(1)
+  tenantId!: string;
+
+  @IsString()
+  @MinLength(1)
+  userId!: string;
+}
+
 /** Verification / reset requests: tenant + email, like login. */
 export class WorkspaceLookupDto {
   @IsEmail()

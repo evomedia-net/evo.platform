@@ -86,6 +86,19 @@ export interface Entitlement {
   daysLeft: number | null;
 }
 
+/** Whether a member would still be admitted to the calling app
+ *  (GET /members/standing). */
+export interface MemberStanding {
+  /** The login door, asked without a password: the member is in that
+   *  workspace and not deactivated, the workspace is usable, and the app is
+   *  enabled for it. False for every refusal, with no reason given. */
+  active: boolean;
+  /** Always false when not active. */
+  tenantAdmin: boolean;
+  /** The member's roles on the calling app. Empty when not active. */
+  roles: string[];
+}
+
 export interface SendEmailParams {
   /** Omit to use the platform default SMTP config. */
   tenantId?: string;

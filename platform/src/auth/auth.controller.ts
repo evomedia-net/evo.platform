@@ -9,7 +9,8 @@ import { AuthService } from './auth.service';
 import { AccountFlowsService } from './account-flows.service';
 import { SignupService } from './signup.service';
 import { resetFormPage, resetInvalidPage, verifyResultPage } from './auth-pages';
-import { EmailFlowDto, WorkspaceLookupDto, LoginDto, RefreshDto, ResetDto, SignupDto, SignupLinkDto, VerifyDto } from './dto';
+import { EmailFlowDto, WorkspaceLookupDto, LoginDto, MemberStandingQueryDto, RefreshDto, ResetDto, SignupDto, SignupLinkDto, VerifyDto } from './dto';
+import { ClientGuard } from './client.guard';
 import { JwtAuthGuard } from './jwt.guard';
 import { PlatformAdminGuard } from './platform-admin.guard';
 import { KeysService } from '../core/keys.service';
@@ -138,6 +139,30 @@ export class AuthController {
     // claim can do is label the page as another of our own products.
     const product = await this.flows.productForResetToken(token);
     res.type('html').send(resetFormPage(token, product.name, product.signInUrl));
+  }
+}
+
+/**
+ * What an app asks about a member it already holds a session for.
+ * Authenticated by client credentials, and its own controller rather than a
+ * route on /auth: that surface carries the tight per-IP budget meant for
+ * password guessing, and an app asks this once per open session per interval
+ * from a single address.
+ */
+@Controller('members')
+export class MembersController {
+  constructor(private auth: AuthService) {}
+
+  /** Would this member still be admitted to the calling app right now. A
+   *  pure DB read; the answer is the same soft "not active" whatever the
+   *  reason, including a workspace the app has no relationship with. */
+  @Get('standing')
+  @UseGuards(ClientGuard)
+  standing(
+    @Query() query: MemberStandingQueryDto,
+    @Req() req: { clientApp: { clientId: string } },
+  ) {
+    return this.auth.memberStanding(query.tenantId, query.userId, req.clientApp);
   }
 }
 

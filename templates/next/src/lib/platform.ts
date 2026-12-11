@@ -11,7 +11,7 @@
  * fully standalone (local credentials, local SMTP, works offline).
  */
 import "server-only";
-import { EvoPlatform, type LoginResult } from "@evoplatform/sdk-node";
+import { EvoPlatform, type LoginResult, type MemberStanding } from "@evoplatform/sdk-node";
 import { prisma } from "@/lib/prisma";
 
 export function isPlatformMode(): boolean {
@@ -134,9 +134,120 @@ export async function provisionFromPlatform(result: LoginResult) {
     });
   }
 
+  // The platform admitted this member a moment ago, which is the freshest
+  // answer there is. Recording it also replaces a remembered "not active"
+  // from before a reactivation, which would otherwise end the new session.
+  rememberStanding(user.id, tenant.id, {
+    active: true,
+    tenantAdmin: claims.tenant_admin,
+    roles: claims.roles,
+  });
+
   // The tenant is returned, not looked up later: the session must be bound to
   // the workspace that was actually authenticated against. Resolving it from
   // the user's memberships instead is what let a second workspace's sign-in
   // land in the first one.
   return { user, tenantId: tenant.id };
+}
+
+/**
+ * How long one answer about a member's standing is good for. Bounds the
+ * window between a member being deactivated on the platform (or the
+ * workspace being suspended there) and this app noticing.
+ *
+ * Minutes, not seconds: each question is a network call on which the
+ * platform verifies this app's client secret. Held in this process rather
+ * than in the session cookie, because auth() cannot rewrite the cookie from a
+ * server component, and a stamp that does not persist would turn "once per
+ * interval" into "on every request".
+ */
+const STANDING_TTL_MS = 5 * 60_000;
+
+/**
+ * How long to wait for the platform's answer. The question is asked from
+ * inside auth(), so an unresponsive platform would otherwise hold every page
+ * of every signed-in user open.
+ */
+const STANDING_TIMEOUT_MS = 3_000;
+
+/** Past this many remembered answers, expired ones are swept on a miss. */
+const STANDING_MEMO_SWEEP_AT = 5_000;
+
+/** The last answer per local (user, workspace). null = no answer was had. */
+const standingMemo = new Map<string, { at: number; standing: MemberStanding | null }>();
+
+const standingKey = (userId: string, tenantId: string) => `${userId}\n${tenantId}`;
+
+function rememberStanding(userId: string, tenantId: string, standing: MemberStanding | null) {
+  const now = Date.now();
+  if (standingMemo.size >= STANDING_MEMO_SWEEP_AT) {
+    for (const [key, entry] of standingMemo) {
+      if (now - entry.at > STANDING_TTL_MS) standingMemo.delete(key);
+    }
+  }
+  standingMemo.set(standingKey(userId, tenantId), { at: now, standing });
+}
+
+/**
+ * Ask the platform whether the member behind an open session would still be
+ * admitted. The local rows only know what the platform said at sign-in: a
+ * member deactivated there, or a workspace suspended there, changes nothing
+ * here, and the session would otherwise outlive the decision by up to its
+ * 30-day cookie.
+ *
+ * Returns the platform's answer, or null when there is NO answer: the local
+ * rows carry no platform ids (made before they were recorded, so there is
+ * nothing to ask about), the platform is unreachable or slow, or it is too
+ * old to have the route. Null must never end a session, or a platform outage
+ * signs everyone out; only an explicit `active: false` does. Either way the
+ * outcome stands for STANDING_TTL_MS, so a "not active" cannot be turned back
+ * into "no answer" by asking again until a request fails.
+ *
+ * An active answer also carries the member's current role, which is applied
+ * to the local membership here, once per answer, by the rules
+ * provisionFromPlatform applies at sign-in. The session picks it up through
+ * its usual role refresh.
+ */
+export async function platformMemberStanding(
+  userId: string,
+  tenantId: string,
+): Promise<MemberStanding | null> {
+  const known = standingMemo.get(standingKey(userId, tenantId));
+  if (known && Date.now() - known.at <= STANDING_TTL_MS) return known.standing;
+
+  const [user, tenant] = await Promise.all([
+    prisma.user.findUnique({ where: { id: userId }, select: { platformUserId: true } }),
+    prisma.tenant.findUnique({ where: { id: tenantId }, select: { platformTenantId: true } }),
+  ]);
+  let standing: MemberStanding | null = null;
+  if (user?.platformUserId && tenant?.platformTenantId) {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      standing = await Promise.race([
+        getPlatform().getMemberStanding({
+          tenantId: tenant.platformTenantId,
+          userId: user.platformUserId,
+        }),
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(() => reject(new Error("timed out")), STANDING_TIMEOUT_MS);
+        }),
+      ]);
+    } catch (err) {
+      console.warn("[platform] member standing: no answer, keeping the session", err);
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  if (standing?.active) {
+    // ADMIN and MEMBER are the platform's to decide; OWNER it never issues,
+    // so an owner's row is left alone (see provisionFromPlatform).
+    const platformRole = standing.roles.includes("admin") ? "ADMIN" : "MEMBER";
+    await prisma.membership.updateMany({
+      where: { userId, tenantId, role: { notIn: ["OWNER", platformRole] } },
+      data: { role: platformRole },
+    });
+  }
+  rememberStanding(userId, tenantId, standing);
+  return standing;
 }

@@ -11,6 +11,7 @@ import {
   defaultWorkspace,
   getPlatform,
   isPlatformMode,
+  platformMemberStanding,
   provisionFromPlatform,
 } from "@/lib/platform";
 
@@ -142,7 +143,25 @@ export const { handlers, auth, signIn, signOut } = NextAuth({
         return token;
       }
 
-      // Not a sign-in. Without this the role written above is frozen for the
+      // Not a sign-in. Platform mode first: the local rows only know what the
+      // platform said at sign-in. Deactivate a member there, or suspend the
+      // workspace, and nothing local changes, so the session kept working
+      // until its cookie expired. platformMemberStanding asks at most once
+      // per interval and answers from memory in between; null is "no answer"
+      // (platform down, or too old to have the route) and keeps the session.
+      if (token.uid && token.tenantId && isPlatformMode()) {
+        const standing = await platformMemberStanding(
+          token.uid as string,
+          token.tenantId as string,
+        );
+        if (standing && !standing.active) {
+          // Same outcome as a membership that is gone: no scope.
+          token.role = null;
+          token.tenantId = null;
+        }
+      }
+
+      // Without this the role written above is frozen for the
       // full 30-day maxAge: demote someone, or remove them from the workspace
       // entirely, and their open session keeps the old access until the cookie
       // expires. Re-resolving bounds that to ROLE_REFRESH_MS instead.

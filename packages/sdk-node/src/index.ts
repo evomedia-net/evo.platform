@@ -21,6 +21,7 @@ export type {
   EvoPlatformOptions,
   LoginParams,
   LoginResult,
+  MemberStanding,
   PasskeyInfo,
   PasskeyLoginOptionsResult,
   PasskeyRegisterOptionsResult,
