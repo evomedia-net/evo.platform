@@ -71,7 +71,27 @@ async function main() {
   });
   check('audit event push', Boolean(event.id));
 
-  // 5. Email — expected to fail cleanly when no SMTP is configured
+  // 5. Member standing with client credentials: the member who just signed
+  // in is active, and an id nobody holds is an answer, not an error.
+  if (claims.tenant_id) {
+    const standing = await platform.getMemberStanding({
+      tenantId: claims.tenant_id,
+      userId: claims.sub,
+    });
+    check('member standing: signed-in member is active', standing.active === true);
+    const stranger = await platform.getMemberStanding({
+      tenantId: claims.tenant_id,
+      userId: 'no-such-member',
+    });
+    check(
+      'member standing: unknown member is not active',
+      stranger.active === false && stranger.roles.length === 0,
+    );
+  } else {
+    check('member standing', false, 'the test login carries no tenant_id');
+  }
+
+  // 6. Email — expected to fail cleanly when no SMTP is configured
   try {
     await platform.sendEmail({ to: 'test@example.com', subject: 'SDK integration test' });
     check('sendEmail', true, 'SMTP configured and send succeeded');
