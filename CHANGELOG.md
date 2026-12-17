@@ -8,6 +8,10 @@ and the release moves them under its version.
 
 ## Unreleased
 
+### Fixed
+
+- **auth:** a workspace whose trial ended, or whose payment grace closed, can still pay without emailing support. Every app's billing page needs a signed-in session, and the platform refused the sign-in outright, so a customer who did not subscribe during the 3-day trial had no way to subscribe after it. Such a workspace is now *lapsed*, not suspended: its admins sign in **billing-only** (`billing_only: true` in the access token, `user.billingOnly` in the login answer, `billingOnly: true` from `GET /members/standing`), a billing-only session cannot manage members, invites or roles, and the first refresh after the payment lands is a full session. Its other members are refused with a message naming who can fix it. A workspace or app access an operator suspended stays refused for everyone. Both SDKs are released at 0.6.0 with the new field ([#PRNUM](https://github.com/evomedia-net/evo.platform/pull/PRNUM), closes [#371](https://github.com/evomedia-net/evo.platform/issues/371))
+
 ### Changed
 
 - **sdk:** both SDKs are released at 0.5.0. `getMemberStanding` / `get_member_standing` reached their source in [#364](https://github.com/evomedia-net/evo.platform/pull/364) without a version bump, so 0.4.2 named two different APIs: the one published before that change and the one built after it. Every app that consumes the SDK vendors a built artifact rather than resolving it from a registry, so a version that does not change when the surface does is a version an app cannot act on. No behaviour changes with this release; it exists so that an app can state which API it holds ([#368](https://github.com/evomedia-net/evo.platform/pull/368))

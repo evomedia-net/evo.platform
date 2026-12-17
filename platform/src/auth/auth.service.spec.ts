@@ -7,7 +7,7 @@ import bcrypt from 'bcryptjs';
 import { mkdtempSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
-import { AuthService } from './auth.service';
+import { AuthService, WorkspaceLapsedException } from './auth.service';
 import { KeysService } from '../core/keys.service';
 
 describe('AuthService.login', () => {
@@ -196,6 +196,71 @@ describe('AuthService.login', () => {
     await expect(svc.login(appLogin)).rejects.toBeInstanceOf(ForbiddenException);
   });
 
+  // #371: a lapsed workspace's admins sign in billing-only, so they can pay.
+  describe('when the workspace has lapsed', () => {
+    const admin = { ...user, isTenantAdmin: true };
+    const lapsedAccess: [string, Record<string, unknown>][] = [
+      ['the trial has ended', { status: 'TRIAL', trialEndsAt: new Date(Date.now() - 1000) }],
+      ['the grace window has closed', { status: 'PAST_DUE', graceUntil: new Date(Date.now() - 1000) }],
+    ];
+
+    it.each(lapsedAccess)('gives an admin a billing-only session when %s', async (_l, patch) => {
+      prisma.user.findFirst.mockResolvedValue(admin);
+      prisma.appTenant.findUnique.mockResolvedValue({ ...enabledAccess, ...patch });
+      const result = await svc.login(appLogin);
+      const claims = keys.verify<Record<string, unknown>>(result.accessToken);
+      expect(claims.billing_only).toBe(true);
+      expect(result.user.billingOnly).toBe(true);
+      expect(audit.record).toHaveBeenLastCalledWith(
+        'auth.login',
+        expect.objectContaining({ detail: { method: 'password', billingOnly: true } }),
+      );
+    });
+
+    it('tells a member who is not an admin who can fix it', async () => {
+      prisma.appTenant.findUnique.mockResolvedValue({ ...enabledAccess, ...lapsedAccess[0][1] });
+      const err = await svc.login(appLogin).catch((e: unknown) => e);
+      expect(err).toBeInstanceOf(WorkspaceLapsedException);
+      expect((err as Error).message).toMatch(/workspace admin can sign in to subscribe/);
+    });
+
+    it('gives an admin a billing-only session when the workspace grace has closed', async () => {
+      prisma.user.findFirst.mockResolvedValue(admin);
+      prisma.tenant.findFirst.mockResolvedValue({
+        ...tenant,
+        status: 'PAST_DUE',
+        graceUntil: new Date(Date.now() - 1000),
+      });
+      const result = await svc.login(appLogin);
+      expect(result.user.billingOnly).toBe(true);
+    });
+
+    // "Lapsed" and "suspended" must not share a door.
+    it('still refuses an admin whose app access an operator suspended', async () => {
+      prisma.user.findFirst.mockResolvedValue(admin);
+      prisma.appTenant.findUnique.mockResolvedValue({ ...enabledAccess, status: 'SUSPENDED' });
+      const err = await svc.login(appLogin).catch((e: unknown) => e);
+      expect(err).toBeInstanceOf(ForbiddenException);
+      expect(err).not.toBeInstanceOf(WorkspaceLapsedException);
+    });
+
+    it('still refuses an admin of a suspended workspace', async () => {
+      prisma.user.findFirst.mockResolvedValue(admin);
+      prisma.tenant.findFirst.mockResolvedValue({ ...tenant, status: 'SUSPENDED' });
+      const err = await svc.login(appLogin).catch((e: unknown) => e);
+      expect(err).toBeInstanceOf(ForbiddenException);
+      expect(err).not.toBeInstanceOf(WorkspaceLapsedException);
+    });
+
+    it('issues an ordinary session, with no billing-only flag, to a paid workspace', async () => {
+      prisma.user.findFirst.mockResolvedValue(admin);
+      const result = await svc.login(appLogin);
+      const claims = keys.verify<Record<string, unknown>>(result.accessToken);
+      expect(claims).not.toHaveProperty('billing_only');
+      expect(result.user).not.toHaveProperty('billingOnly');
+    });
+  });
+
   it('skips the enablement gate for tenant logins without an app scope', async () => {
     prisma.appTenant.findUnique.mockResolvedValue(null);
     const result = await svc.login({
@@ -254,9 +319,31 @@ describe('AuthService.refresh tenant gate', () => {
   // grace window had closed kept working indefinitely for anyone holding a
   // refresh token: each call rotates a fresh 30-day token, and the billing
   // lockout only ever reached users who fully signed out (security #129).
-  it('refuses once the PAST_DUE grace window has closed', async () => {
+  it('refuses a member who is not an admin once the PAST_DUE grace window has closed', async () => {
     const past = new Date(Date.now() - 24 * 60 * 60 * 1000);
-    const { svc } = makeSvc({ id: 't1', status: 'PAST_DUE', graceUntil: past, deletedAt: null });
+    const { svc } = makeSvc(
+      { id: 't1', status: 'PAST_DUE', graceUntil: past, deletedAt: null },
+      { user: { ...user, isTenantAdmin: false, tenant: { id: 't1', status: 'PAST_DUE', graceUntil: past, deletedAt: null } } },
+    );
+
+    await expect(svc.refresh('raw')).rejects.toBeInstanceOf(ForbiddenException);
+  });
+
+  // #371: the admin keeps a billing-only session, and the refresh after the
+  // payment lands is a full one, with no second sign-in.
+  it('refreshes an admin into billing-only once grace closes, and back once paid', async () => {
+    const past = new Date(Date.now() - 24 * 60 * 60 * 1000);
+    const lapsed = makeSvc({ id: 't1', status: 'PAST_DUE', graceUntil: past, deletedAt: null });
+    const during = await lapsed.svc.refresh('raw');
+    expect(keys.verify<Record<string, unknown>>(during.accessToken).billing_only).toBe(true);
+
+    const paid = makeSvc({ id: 't1', status: 'ACTIVE', graceUntil: null, deletedAt: null });
+    const after = await paid.svc.refresh('raw');
+    expect(keys.verify<Record<string, unknown>>(after.accessToken)).not.toHaveProperty('billing_only');
+  });
+
+  it('still refuses an admin of a suspended workspace', async () => {
+    const { svc } = makeSvc({ id: 't1', status: 'SUSPENDED', graceUntil: null, deletedAt: null });
 
     await expect(svc.refresh('raw')).rejects.toBeInstanceOf(ForbiddenException);
   });
@@ -323,6 +410,7 @@ describe('AuthService.memberStanding', () => {
       active: true,
       tenantAdmin: true,
       roles: ['admin'],
+      billingOnly: false,
     });
     // The member is looked up inside the named workspace, never by id alone:
     // a user id from one workspace must not answer for another.
@@ -345,7 +433,6 @@ describe('AuthService.memberStanding', () => {
   const unusableTenants: [string, Record<string, unknown>][] = [
     ['suspended', { status: 'SUSPENDED' }],
     ['soft-deleted', { deletedAt: new Date() }],
-    ['past its billing grace', { status: 'PAST_DUE', graceUntil: new Date(Date.now() - 1000) }],
   ];
   it.each(unusableTenants)('answers not active for a %s workspace', async (_label, patch) => {
     prisma.tenant.findUnique.mockResolvedValue({ ...tenant, ...patch });
@@ -361,13 +448,40 @@ describe('AuthService.memberStanding', () => {
     expect((await svc.memberStanding('t1', 'u1', app)).active).toBe(true);
   });
 
-  const closedAccess: [string, Record<string, unknown>][] = [
-    ['is suspended', { status: 'SUSPENDED' }],
-    ['trial has ended', { status: 'TRIAL', trialEndsAt: new Date(Date.now() - 1000) }],
-    ['grace has expired', { status: 'PAST_DUE', graceUntil: new Date(Date.now() - 1000) }],
+  it('answers not active when the app access is suspended', async () => {
+    prisma.appTenant.findUnique.mockResolvedValue({ ...access, status: 'SUSPENDED' });
+    expect(await svc.memberStanding('t1', 'u1', app)).toEqual(INACTIVE);
+  });
+
+  // #371: a lapsed workspace keeps its admins billing-only, so the app's
+  // standing check does not end the session opened to pay. Its other
+  // members are out.
+  const lapsed: [string, () => void][] = [
+    ['the app trial has ended', () =>
+      prisma.appTenant.findUnique.mockResolvedValue({
+        ...access, status: 'TRIAL', trialEndsAt: new Date(Date.now() - 1000),
+      })],
+    ['the app grace has expired', () =>
+      prisma.appTenant.findUnique.mockResolvedValue({
+        ...access, status: 'PAST_DUE', graceUntil: new Date(Date.now() - 1000),
+      })],
+    ['the workspace grace has expired', () =>
+      prisma.tenant.findUnique.mockResolvedValue({
+        ...tenant, status: 'PAST_DUE', graceUntil: new Date(Date.now() - 1000),
+      })],
   ];
-  it.each(closedAccess)('answers not active when the app access %s', async (_label, patch) => {
-    prisma.appTenant.findUnique.mockResolvedValue({ ...access, ...patch });
+  it.each(lapsed)('answers billing-only for an admin when %s', async (_label, arrange) => {
+    arrange();
+    expect(await svc.memberStanding('t1', 'u1', app)).toEqual({
+      active: true,
+      tenantAdmin: true,
+      roles: ['admin'],
+      billingOnly: true,
+    });
+  });
+  it.each(lapsed)('answers not active for a non-admin when %s', async (_label, arrange) => {
+    arrange();
+    prisma.user.findFirst.mockResolvedValue({ ...member, isTenantAdmin: false });
     expect(await svc.memberStanding('t1', 'u1', app)).toEqual(INACTIVE);
   });
 

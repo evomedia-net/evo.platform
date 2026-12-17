@@ -33,6 +33,29 @@ Statuses
 | PAST_DUE | A renewal failed; graceUntil is the cutoff | Until that moment |
 | SUSPENDED | Cancelled, unpaid past grace, or suspended by an admin | No |
 
+A lapsed workspace can still pay
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+A workspace whose trial has ended, or whose PAST_DUE grace has closed, has
+lapsed. That is not the same as SUSPENDED, which is an operator's
+decision and stays a closed door.
+
+- Its admins can still sign in, but only billing-only: the access
+  token carries billing_only: true, the login answer has
+  user.billingOnly: true, and GET /members/standing answers
+  {active: true, billingOnly: true}. The app shows its billing page and
+  nothing else, so the admin can subscribe or replace the card that failed.
+  A billing-only session cannot manage members, invites or roles.
+- Its other members are refused, with a message that says a workspace
+  admin can sign in to subscribe (or to update billing).
+- When the payment lands, the next standing check answers
+  billingOnly: false and the next refresh issues a full token. The admin
+  does not sign in again.
+
+Before this, a trial that ended without a subscription could only be paid for
+by emailing support, because every billing page needs a signed-in session
+(#371).
+
 Stripe's own states map in one direction only — cancel a subscription in
 Stripe, never by editing a row here, or the next webhook puts it back.
 

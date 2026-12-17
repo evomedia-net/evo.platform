@@ -326,7 +326,12 @@ class EvoPlatform:
 
     def get_member_standing(self, *, tenant_id: str, user_id: str) -> dict[str, Any]:
         """Whether a member this app holds a session for would still be
-        admitted right now: ``{"active", "tenantAdmin", "roles"}``.
+        admitted right now: ``{"active", "tenantAdmin", "roles"}``, plus
+        ``billingOnly`` on an active answer. ``billingOnly: True`` means the
+        workspace's trial ended or its payment grace closed and this admin
+        may only reach billing; lift that as soon as it turns false, which is
+        the payment landing. A lapsed workspace's other members are simply
+        ``active: False``.
 
         An app's own session outlives the access token it was created from,
         so a member deactivated on the platform, or a workspace suspended

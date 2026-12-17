@@ -54,6 +54,11 @@ export interface LoginResult {
     platformAdmin: boolean;
     tenantAdmin: boolean;
     tenant: { id: string; slug: string; name: string } | null;
+    /** Present, and true, only on a billing-only session: the workspace's
+     *  trial ended or its payment grace closed, and this admin may do nothing
+     *  but subscribe or fix billing until it is paid. The access token
+     *  carries the same as the `billing_only` claim. */
+    billingOnly?: true;
   };
 }
 
@@ -97,6 +102,11 @@ export interface MemberStanding {
   tenantAdmin: boolean;
   /** The member's roles on the calling app. Empty when not active. */
   roles: string[];
+  /** On an active answer: true when the workspace has lapsed (trial ended or
+   *  payment grace closed) and this admin may only reach billing. Lift the
+   *  restriction as soon as it turns false: that is the payment landing.
+   *  Absent on an inactive answer. */
+  billingOnly?: boolean;
 }
 
 export interface SendEmailParams {

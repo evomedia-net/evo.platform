@@ -29,6 +29,18 @@ export type UserWithRoles = Prisma.UserGetPayload<{
  *  path takes the same time as a wrong password. Computed once at load. */
 const DUMMY_HASH = bcrypt.hashSync('no-such-account-timing-pad', 10);
 
+/**
+ * A workspace that has stopped paying, as opposed to one an operator shut:
+ * its trial ended, or a past-due grace window closed. Its admins may still
+ * sign in far enough to pay (a billing-only session, #371); everyone else is
+ * refused with a message that says who can fix it. An operator's SUSPENDED
+ * is never lapsed: the two states must not share a door.
+ */
+export class WorkspaceLapsedException extends ForbiddenException {}
+
+/** The claim and response flag a billing-only session carries. */
+export const BILLING_ONLY_CLAIM = 'billing_only';
+
 @Injectable()
 export class AuthService {
   constructor(
@@ -78,15 +90,14 @@ export class AuthService {
     if (!user.emailVerifiedAt) {
       throw new ForbiddenException('Email not verified');
     }
-    this.assertTenantUsable(tenant);
-    await this.assertAppEnabled(tenant, clientId);
-    const result = await this.issueTokens(user, tenant, clientId);
+    const billingOnly = await this.admissionFor(user, tenant, clientId);
+    const result = await this.issueTokens(user, tenant, clientId, billingOnly);
     await this.audit.record('auth.login', {
       tenantId: tenant?.id,
       userId: user.id,
       appClientId: clientId,
       ip: meta.ip,
-      detail: { method: meta.method },
+      detail: billingOnly ? { method: meta.method, billingOnly: true } : { method: meta.method },
     });
     return result;
   }
@@ -118,14 +129,40 @@ export class AuthService {
     // working forever for anyone holding a refresh token: each call rotates a
     // fresh 30-day token, and the billing lockout only ever reached users who
     // fully signed out.
-    this.assertTenantUsable(tenant ?? null);
-    await this.assertAppEnabled(tenant ?? null, stored.appClientId ?? undefined);
+    // A billing-only session refreshes into a full one once the workspace
+    // pays, with no second sign-in: the gate is re-run on every refresh.
+    const billingOnly = await this.admissionFor(
+      user,
+      tenant ?? null,
+      stored.appClientId ?? undefined,
+    );
     // Rotate: revoke the used token, issue a fresh pair
     await this.prisma.refreshToken.update({
       where: { id: stored.id },
       data: { revokedAt: new Date() },
     });
-    return this.issueTokens(user, tenant ?? null, stored.appClientId ?? undefined);
+    return this.issueTokens(user, tenant ?? null, stored.appClientId ?? undefined, billingOnly);
+  }
+
+  /**
+   * The one door login, refresh and standing share. Throws for anyone who may
+   * not hold a session at all; answers `true` when the session must be
+   * billing-only: the workspace has lapsed and the person is one of its
+   * admins, the only people who can pay (#371).
+   */
+  private async admissionFor(
+    user: { isTenantAdmin: boolean },
+    tenant: Tenant | null,
+    clientId: string | undefined,
+  ): Promise<boolean> {
+    try {
+      this.assertTenantUsable(tenant);
+      await this.assertAppEnabled(tenant, clientId);
+      return false;
+    } catch (err) {
+      if (err instanceof WorkspaceLapsedException && user.isTenantAdmin) return true;
+      throw err;
+    }
   }
 
   /**
@@ -189,26 +226,33 @@ export class AuthService {
     tenantId: string,
     userId: string,
     app: { clientId: string },
-  ): Promise<{ active: boolean; tenantAdmin: boolean; roles: string[] }> {
+  ): Promise<{ active: boolean; tenantAdmin: boolean; roles: string[]; billingOnly?: boolean }> {
     const inactive = { active: false, tenantAdmin: false, roles: [] };
     const tenant = await this.prisma.tenant.findUnique({ where: { id: tenantId } });
     if (!tenant) return inactive;
+    let lapsed = false;
     try {
       this.assertTenantUsable(tenant);
       await this.assertAppEnabled(tenant, app.clientId);
     } catch (err) {
-      if (err instanceof ForbiddenException) return inactive;
-      throw err;
+      if (err instanceof WorkspaceLapsedException) lapsed = true;
+      else if (err instanceof ForbiddenException) return inactive;
+      else throw err;
     }
     const user = await this.prisma.user.findFirst({
       where: { id: userId, tenantId: tenant.id, deletedAt: null },
       include: { roles: { include: { role: { include: { app: true } } } } },
     });
     if (!user || !user.emailVerifiedAt) return inactive;
+    // A lapsed workspace keeps its admins, billing-only, so a session opened
+    // to pay is not ended by the app's next standing check, and becomes a
+    // full one the moment the payment lands. Its other members are out.
+    if (lapsed && !user.isTenantAdmin) return inactive;
     return {
       active: true,
       tenantAdmin: user.isTenantAdmin,
       roles: this.rolesForApp(user, app.clientId),
+      billingOnly: lapsed,
     };
   }
 
@@ -230,8 +274,13 @@ export class AuthService {
     // PAST_DUE keeps working until the billing grace window closes.
     const graceExpired =
       tenant.status === 'PAST_DUE' && tenant.graceUntil != null && tenant.graceUntil < new Date();
-    if (tenant.deletedAt || tenant.status === 'SUSPENDED' || graceExpired) {
+    if (tenant.deletedAt || tenant.status === 'SUSPENDED') {
       throw new ForbiddenException('Tenant is suspended');
+    }
+    if (graceExpired) {
+      throw new WorkspaceLapsedException(
+        'Payment is overdue for this workspace. A workspace admin can sign in to update billing.',
+      );
     }
   }
 
@@ -256,14 +305,18 @@ export class AuthService {
       enablement.trialEndsAt != null &&
       enablement.trialEndsAt < now
     ) {
-      throw new ForbiddenException('Trial has ended for this workspace');
+      throw new WorkspaceLapsedException(
+        'Trial has ended for this workspace. A workspace admin can sign in to subscribe.',
+      );
     }
     if (
       enablement.status === 'PAST_DUE' &&
       enablement.graceUntil != null &&
       enablement.graceUntil < now
     ) {
-      throw new ForbiddenException('App access is suspended for this workspace');
+      throw new WorkspaceLapsedException(
+        'Payment is overdue for this workspace. A workspace admin can sign in to update billing.',
+      );
     }
   }
 
@@ -273,9 +326,17 @@ export class AuthService {
       .map((ur) => ur.role.name);
   }
 
-  private async issueTokens(user: UserWithRoles, tenant: Tenant | null, clientId?: string) {
+  private async issueTokens(
+    user: UserWithRoles,
+    tenant: Tenant | null,
+    clientId?: string,
+    billingOnly = false,
+  ) {
     const accessToken = this.keys.sign(
       {
+        // Present only on a billing-only session, so every existing token
+        // and every app that predates #371 reads exactly as before.
+        ...(billingOnly ? { [BILLING_ONLY_CLAIM]: true } : {}),
         sub: user.id,
         email: user.email,
         tenant_id: tenant?.id ?? null,
@@ -309,6 +370,7 @@ export class AuthService {
         platformAdmin: user.isPlatformAdmin,
         tenantAdmin: user.isTenantAdmin,
         tenant: tenant ? { id: tenant.id, slug: tenant.slug, name: tenant.name } : null,
+        ...(billingOnly ? { billingOnly: true } : {}),
       },
     };
   }
