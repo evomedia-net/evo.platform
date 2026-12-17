@@ -12,6 +12,10 @@ and the release moves them under its version.
 
 - **sdk:** both SDKs are released at 0.5.0. `getMemberStanding` / `get_member_standing` reached their source in [#364](https://github.com/evomedia-net/evo.platform/pull/364) without a version bump, so 0.4.2 named two different APIs: the one published before that change and the one built after it. Every app that consumes the SDK vendors a built artifact rather than resolving it from a registry, so a version that does not change when the surface does is a version an app cannot act on. No behaviour changes with this release; it exists so that an app can state which API it holds ([#368](https://github.com/evomedia-net/evo.platform/pull/368))
 
+### Fixed
+
+- **billing:** **Manage billing** opens the app's own Stripe portal instead of the account default, which on a shared Stripe account was the donations page, with plan switching and address changes switched off. The platform creates each app's portal configuration the first time it is opened and rewrites it from the app's prices on every open, so a customer can switch tier or term, update their details and payment method, see invoices, and cancel at period end. `BILLING_TERMS_URL` and `BILLING_PRIVACY_URL` link terms and privacy pages from it ([#366](https://github.com/evomedia-net/evo.platform/issues/366))
+
 ## v0.0.1.0.40 - 2026-12-11
 
 ### Added

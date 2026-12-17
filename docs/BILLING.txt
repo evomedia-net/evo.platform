@@ -58,7 +58,8 @@ From that, each app renders:
   nothing at all.
 - a billing card in settings: the current plan, the tiers on offer from
   GET /billing/prices, an Upgrade button (checkout) and a Manage
-  billing button (Stripe's portal — payment method, invoices, cancel).
+  billing button (Stripe's portal — switch plan or term, payment method,
+  billing details, invoices, cancel). See The billing portal (#the-billing-portal).
 
 Both endpoints sit behind ClientGuard, and both are scoped to the calling
 app's own tenants: an app can only transact for a workspace it already has a
@@ -69,7 +70,9 @@ Setting up an app to sell
 -------------------------
 
 1. In Stripe, create a Product and a recurring Price. One product per
-   app; one price per (tier, billing period). Prices are immutable in amount
+   tier, so the plan is named wherever Stripe shows a product name — Checkout,
+   invoices, receipts, the billing portal; one price per billing period of
+   that tier. Prices are immutable in amount
    and cadence — changing what something costs means archiving the price and
    creating a new one.
 2. In the console, open the app and add the price under Prices: paste
@@ -97,6 +100,37 @@ convincingly.
 For the same reason a price cannot be registered while
 STRIPE_SECRET_KEY is unset — there would be nothing to read the facts
 from, and a row saved from a placeholder advertises a figure nobody checked.
+
+The billing portal
+~~~~~~~~~~~~~~~~~~
+
+Manage billing opens Stripe's customer portal, and each app gets a portal
+configuration of its own. Nothing needs setting up: the platform creates it the
+first time one of the app's customers opens the portal, stores its id on the
+app, and rewrites it from the app's registered prices on every open after that.
+A price added or removed in the console reaches the portal on its next open.
+
+What the customer can do there:
+
+- switch to any recurring price the app sells — another tier, or the same
+  tier on a longer term — and to nothing else; a switch is prorated, and the
+  webhook stamps the new tier onto the workspace like any other subscription
+  change
+- update their name, email, address and tax id, and their payment method
+- see and download invoices
+- cancel, effective at the end of the period they have paid for
+
+BILLING_TERMS_URL and BILLING_PRIVACY_URL put links to your terms and
+privacy pages on every app's portal.
+
+Why not the account default: a session that names no configuration gets the
+Stripe account's default one, and on an account shared by several products the
+default belongs to one of the others. Before this, DocketMail's Manage
+billing opened the donations page, with plan switching and address changes
+both switched off (#366 (https://github.com/evomedia-net/evo.platform/issues/366)).
+Moving from test keys to live needs nothing either: the stored test-mode id is
+unknown to the live account, so the platform makes a live configuration in its
+place.
 
 Refresh, and the unverified badge
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -172,6 +206,8 @@ Settings that matter alongside the keys:
 | STRIPE_WEBHOOK_SECRET | Per endpoint. Wrong value = events rejected, so a subscription is paid for and never grants access |
 | BILLING_GRACE_DAYS | How long a PAST_DUE workspace keeps working. Default 7 |
 | SIGNUP_TRIAL_DAYS | Trial granted on self-service signup |
+| BILLING_TERMS_URL | Terms of service, linked from every app's billing portal. Optional |
+| BILLING_PRIVACY_URL | Privacy policy, linked from every app's billing portal. Optional |
 
 When a payment fails
 --------------------

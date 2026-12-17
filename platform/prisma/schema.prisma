@@ -157,6 +157,12 @@ model App {
   brand            Json?
   // What this app sells. No row = not sellable yet.
   prices           AppPrice[]
+  // This app's own Stripe billing-portal configuration, created the first
+  // time one of its customers opens "Manage billing" and rewritten from its
+  // prices on every open (#366). Null until then. The portal never falls back
+  // to the account default, which on a shared Stripe account belongs to some
+  // other product.
+  stripePortalConfigId String?
 
   @@map("apps")
 }

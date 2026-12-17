@@ -8,7 +8,7 @@ import {
   ServiceUnavailableException,
 } from '@nestjs/common';
 import Stripe from 'stripe';
-import { BillingService } from './billing.service';
+import { BillingService, portalConfigurationParams } from './billing.service';
 import { config, stripeMode } from '../config';
 
 const WEBHOOK_SECRET = 'whsec_test_secret';
@@ -533,16 +533,91 @@ describe('describePrice', () => {
 describe('portal', () => {
   const fakeStripe = () => ({
     customers: { create: jest.fn().mockResolvedValue({ id: 'cus_new' }) },
-    billingPortal: { sessions: { create: jest.fn().mockResolvedValue({ url: 'https://stripe.test/p' }) } },
+    billingPortal: {
+      sessions: { create: jest.fn().mockResolvedValue({ url: 'https://stripe.test/p' }) },
+      configurations: {
+        create: jest.fn().mockResolvedValue({ id: 'bpc_new' }),
+        update: jest.fn().mockResolvedValue({ id: 'bpc_stored' }),
+      },
+    },
   });
+  // The app row the portal reads its stored configuration id from.
+  const withApp = (stripePortalConfigId: string | null) => {
+    const prisma = makePrisma();
+    return Object.assign(prisma, {
+      app: {
+        findUnique: jest.fn().mockResolvedValue({ name: 'demo', displayName: 'Demo', stripePortalConfigId }),
+        update: jest.fn().mockResolvedValue({}),
+      },
+    });
+  };
+  const open = (prisma: unknown, stripe: unknown) =>
+    makeSvc(prisma, stripe).portal({ tenantId: 't1', returnUrl: 'https://app.test/billing' }, app);
 
   it('opens the portal for a tenant the app has a relationship with', async () => {
     const stripe = fakeStripe();
-    const out = await makeSvc(makePrisma(), stripe).portal(
-      { tenantId: 't1', returnUrl: 'https://app.test/billing' },
-      app,
-    );
+    const out = await open(withApp(null), stripe);
     expect(out.url).toBe('https://stripe.test/p');
+  });
+
+  // #366: with no configuration named, Stripe served the account default -
+  // the donations page - to every app's customers.
+  it("opens this app's own configuration, never the account default", async () => {
+    const stripe = fakeStripe();
+    await open(withApp(null), stripe);
+    expect(stripe.billingPortal.sessions.create).toHaveBeenCalledWith(
+      expect.objectContaining({ configuration: 'bpc_new' }),
+    );
+  });
+
+  it('creates the configuration the first time and stores its id on the app', async () => {
+    const stripe = fakeStripe();
+    const prisma = withApp(null);
+    await open(prisma, stripe);
+    expect(stripe.billingPortal.configurations.create).toHaveBeenCalledTimes(1);
+    expect(prisma.app.update).toHaveBeenCalledWith({
+      where: { id: 'a1' },
+      data: { stripePortalConfigId: 'bpc_new' },
+    });
+  });
+
+  it('rewrites the stored configuration from current prices instead of making another', async () => {
+    const stripe = fakeStripe();
+    const prisma = withApp('bpc_stored');
+    await open(prisma, stripe);
+    expect(stripe.billingPortal.configurations.update).toHaveBeenCalledWith(
+      'bpc_stored',
+      expect.objectContaining({ metadata: { evo_platform_app: 'a1' } }),
+    );
+    expect(stripe.billingPortal.configurations.create).not.toHaveBeenCalled();
+    expect(prisma.app.update).not.toHaveBeenCalled();
+    expect(stripe.billingPortal.sessions.create).toHaveBeenCalledWith(
+      expect.objectContaining({ configuration: 'bpc_stored' }),
+    );
+  });
+
+  it('replaces a stored id Stripe no longer knows, as after moving from test keys to live', async () => {
+    const stripe = fakeStripe();
+    stripe.billingPortal.configurations.update.mockRejectedValue(
+      Object.assign(new Error('No such configuration'), { code: 'resource_missing' }),
+    );
+    const prisma = withApp('bpc_test_mode');
+    await open(prisma, stripe);
+    expect(stripe.billingPortal.configurations.create).toHaveBeenCalledTimes(1);
+    expect(prisma.app.update).toHaveBeenCalledWith({
+      where: { id: 'a1' },
+      data: { stripePortalConfigId: 'bpc_new' },
+    });
+  });
+
+  it('surfaces any other Stripe failure rather than making a second configuration', async () => {
+    const stripe = fakeStripe();
+    stripe.billingPortal.configurations.update.mockRejectedValue(
+      Object.assign(new Error('rate limited'), { code: 'rate_limit' }),
+    );
+    await expect(open(withApp('bpc_stored'), stripe)).rejects.toThrow('rate limited');
+    expect(stripe.billingPortal.configurations.create).not.toHaveBeenCalled();
+    expect(stripe.billingPortal.sessions.create).not.toHaveBeenCalled();
   });
 
   it("refuses the portal for another app's tenant — it exposes the whole customer", async () => {
@@ -560,6 +635,73 @@ describe('portal', () => {
         app,
       ),
     ).rejects.toBeInstanceOf(BadRequestException);
+  });
+});
+
+describe('portalConfigurationParams', () => {
+  const price = (stripePriceId: string, stripeProductId: string, interval = 'month') => ({
+    stripePriceId,
+    stripeProductId,
+    interval,
+  });
+  const build = (prices: ReturnType<typeof price>[], extra: Record<string, string> = {}) =>
+    portalConfigurationParams({ appId: 'a1', productName: 'DocketMail', prices, ...extra });
+
+  it("offers every recurring price the app sells, grouped by product, and nothing else", () => {
+    const out = build([
+      price('p5m', 'prod_5'),
+      price('p5h', 'prod_5'),
+      price('p5y', 'prod_5', 'year'),
+      price('p10m', 'prod_10'),
+    ]);
+    expect(out.features.subscription_update).toEqual({
+      enabled: true,
+      default_allowed_updates: ['price'],
+      products: [
+        { product: 'prod_5', prices: ['p5m', 'p5h', 'p5y'] },
+        { product: 'prod_10', prices: ['p10m'] },
+      ],
+      proration_behavior: 'create_prorations',
+    });
+  });
+
+  it('leaves one-time prices out: there is no subscription to switch', () => {
+    const out = build([price('pm', 'prod_a'), price('ponce', 'prod_b', 'once')]);
+    expect(out.features.subscription_update?.products).toEqual([{ product: 'prod_a', prices: ['pm'] }]);
+  });
+
+  it('switches plan changes off when the app sells nothing recurring', () => {
+    expect(build([]).features.subscription_update).toEqual({ enabled: false });
+  });
+
+  // Exactly what the donations default had switched off (#366).
+  it('lets the customer update their details and cancels at period end', () => {
+    const f = build([price('pm', 'prod_a')]).features;
+    expect(f.customer_update).toEqual({ enabled: true, allowed_updates: ['name', 'email', 'address', 'tax_id'] });
+    expect(f.subscription_cancel).toEqual({ enabled: true, mode: 'at_period_end' });
+    expect(f.invoice_history).toEqual({ enabled: true });
+    expect(f.payment_method_update).toEqual({ enabled: true });
+  });
+
+  it('names the product in the headline, within the 60 characters Stripe allows', () => {
+    expect(build([]).business_profile?.headline).toBe('DocketMail: plans, payment methods and invoices.');
+    const long = portalConfigurationParams({ appId: 'a1', productName: 'A'.repeat(70), prices: [] });
+    expect((long.business_profile?.headline ?? '').length).toBeLessThanOrEqual(60);
+  });
+
+  it('links the terms and privacy pages only when they are configured', () => {
+    expect(build([]).business_profile).not.toHaveProperty('terms_of_service_url');
+    expect(build([]).business_profile).not.toHaveProperty('privacy_policy_url');
+    const linked = build([], { termsUrl: 'https://x.test/terms', privacyUrl: 'https://x.test/privacy' });
+    expect(linked.business_profile).toMatchObject({
+      terms_of_service_url: 'https://x.test/terms',
+      privacy_policy_url: 'https://x.test/privacy',
+    });
+  });
+
+  it('tags the configuration with the app it belongs to', () => {
+    expect(build([]).metadata).toEqual({ evo_platform_app: 'a1' });
+    expect(build([]).name).toBe('DocketMail (evo.platform)');
   });
 });
 
