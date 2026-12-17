@@ -53,6 +53,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import sys
 import urllib.error
 import urllib.parse
@@ -61,6 +62,7 @@ from typing import Any
 
 API = "https://api.stripe.com/v1"
 VALID_INTERVALS = {"day", "week", "month", "year"}
+TAX_CODE = re.compile(r"txcd_\d{8}")
 
 
 class StripeError(RuntimeError):
@@ -145,6 +147,14 @@ def validate(catalogue: dict) -> list[str]:
         else:
             seen_names.add(name)
 
+        # Stripe Managed Payments refuses to sell a product without a tax
+        # code, and it says so only when a customer's checkout fails (#375).
+        # Optional here, because an account without Managed Payments does not
+        # need one, but a malformed one is caught before anything is created.
+        tax_code = product.get("tax_code")
+        if tax_code is not None and not (isinstance(tax_code, str) and TAX_CODE.fullmatch(tax_code)):
+            problems.append(f'{where}: "tax_code" must look like txcd_ and 8 digits, e.g. txcd_10103001')
+
         prices = product.get("prices")
         if not isinstance(prices, list) or not prices:
             problems.append(f'{where}: "prices" must be a non-empty list')
@@ -220,12 +230,24 @@ def run(key: str, catalogue: dict, apply: bool) -> list[dict]:
     for spec in catalogue["products"]:
         name = spec["name"]
         product = find_product(products, name)
+        tax_code = spec.get("tax_code")
         if product:
             action = "exists"
+            # A product that already exists keeps whatever tax code it was
+            # made with unless the catalogue names one, and then it is set -
+            # otherwise a catalogue built before #375 stays unsellable.
+            if tax_code and product.get("tax_code") != tax_code:
+                if apply:
+                    product = _request(key, "POST", f"products/{product['id']}", {"tax_code": tax_code})
+                    action = "tax code set"
+                else:
+                    action = "would set tax code"
         elif apply:
             form = {"name": name}
             if spec.get("description"):
                 form["description"] = spec["description"]
+            if tax_code:
+                form["tax_code"] = tax_code
             product = _request(key, "POST", "products", form)
             products.append(product)
             action = "created"
