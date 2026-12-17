@@ -34,6 +34,52 @@ export interface PriceFacts {
 export const ONCE = 'once';
 
 /** The calling app, as attached to the request by ClientGuard. */
+/** What one app's billing portal offers, built from the prices it sells. */
+export function portalConfigurationParams(input: {
+  appId: string;
+  productName: string;
+  prices: { stripePriceId: string; stripeProductId: string; interval: string }[];
+  termsUrl?: string;
+  privacyUrl?: string;
+}): Stripe.BillingPortal.ConfigurationCreateParams {
+  // A customer may switch to any recurring price this app sells - another
+  // tier, or the same tier on a longer term - and to nothing else: a product
+  // missing from this list cannot be chosen from this app's portal. One-time
+  // prices have no subscription to switch.
+  const byProduct = new Map<string, string[]>();
+  for (const p of input.prices) {
+    if (p.interval === ONCE) continue;
+    byProduct.set(p.stripeProductId, [...(byProduct.get(p.stripeProductId) ?? []), p.stripePriceId]);
+  }
+  const products = [...byProduct].map(([product, prices]) => ({ product, prices }));
+  // Stripe caps the headline at 60 characters.
+  const headline = `${input.productName}: plans, payment methods and invoices.`;
+  return {
+    name: `${input.productName} (evo.platform)`,
+    metadata: { evo_platform_app: input.appId },
+    business_profile: {
+      headline: headline.length <= 60 ? headline : `${input.productName} billing`.slice(0, 60),
+      ...(input.termsUrl ? { terms_of_service_url: input.termsUrl } : {}),
+      ...(input.privacyUrl ? { privacy_policy_url: input.privacyUrl } : {}),
+    },
+    features: {
+      customer_update: { enabled: true, allowed_updates: ['name', 'email', 'address', 'tax_id'] },
+      invoice_history: { enabled: true },
+      payment_method_update: { enabled: true },
+      // At period end: the customer keeps what they already paid for.
+      subscription_cancel: { enabled: true, mode: 'at_period_end' },
+      subscription_update: products.length
+        ? {
+            enabled: true,
+            default_allowed_updates: ['price'],
+            products,
+            proration_behavior: 'create_prorations',
+          }
+        : { enabled: false },
+    },
+  };
+}
+
 export interface CallingApp {
   id: string;
   clientId: string;
@@ -386,11 +432,60 @@ export class BillingService {
     await this.requireRelationship(dto.tenantId, app);
     this.assertRedirectAllowed(dto.returnUrl, app);
     const customer = await this.ensureCustomer(dto.tenantId);
+    const configuration = await this.portalConfiguration(app);
     const session = await this.requireStripe().billingPortal.sessions.create({
       customer,
       return_url: dto.returnUrl,
+      configuration,
     });
     return { url: session.url };
+  }
+
+  /**
+   * The calling app's own portal configuration (#366).
+   *
+   * A session that names no configuration gets the account default, and on a
+   * Stripe account shared by several products the default belongs to one of
+   * the others: DocketMail's "Manage billing" opened the donations page, with
+   * plan switching and address changes both switched off. So every app gets a
+   * configuration of its own, made the first time one of its customers opens
+   * the portal and rewritten from its registered prices on every open after
+   * that. Rewriting costs one Stripe call on a rare click, and means a price
+   * added or retired in the console reaches the portal without anyone
+   * remembering to sync it.
+   *
+   * A stored id Stripe no longer knows - the deployment moved from test keys
+   * to live, whose objects are separate - is replaced rather than surfaced as
+   * an error the customer can do nothing about.
+   */
+  private async portalConfiguration(app: CallingApp): Promise<string> {
+    const row = await this.prisma.app.findUnique({
+      where: { id: app.id },
+      select: { name: true, displayName: true, stripePortalConfigId: true },
+    });
+    if (!row) throw new NotFoundException('App not found');
+    const params = portalConfigurationParams({
+      appId: app.id,
+      productName: row.displayName || row.name,
+      prices: await this.listPrices(app.id),
+      termsUrl: config.stripe.termsUrl,
+      privacyUrl: config.stripe.privacyUrl,
+    });
+    const stripe = this.requireStripe();
+    if (row.stripePortalConfigId) {
+      try {
+        await stripe.billingPortal.configurations.update(row.stripePortalConfigId, params);
+        return row.stripePortalConfigId;
+      } catch (err) {
+        if ((err as { code?: string }).code !== 'resource_missing') throw err;
+      }
+    }
+    const created = await stripe.billingPortal.configurations.create(params);
+    await this.prisma.app.update({
+      where: { id: app.id },
+      data: { stripePortalConfigId: created.id },
+    });
+    return created.id;
   }
 
   // ---- webhook ----

@@ -12,9 +12,15 @@ and the release moves them under its version.
 
 - **auth:** a workspace whose trial ended, or whose payment grace closed, can still pay without emailing support. Every app's billing page needs a signed-in session, and the platform refused the sign-in outright, so a customer who did not subscribe during the 3-day trial had no way to subscribe after it. Such a workspace is now *lapsed*, not suspended: its admins sign in **billing-only** (`billing_only: true` in the access token, `user.billingOnly` in the login answer, `billingOnly: true` from `GET /members/standing`), a billing-only session cannot manage members, invites or roles, and the first refresh after the payment lands is a full session. Its other members are refused with a message naming who can fix it. A workspace or app access an operator suspended stays refused for everyone. Both SDKs are released at 0.6.0 with the new field ([#373](https://github.com/evomedia-net/evo.platform/pull/373), closes [#371](https://github.com/evomedia-net/evo.platform/issues/371))
 
+## v0.0.1.0.41 - 2026-12-17
+
 ### Changed
 
 - **sdk:** both SDKs are released at 0.5.0. `getMemberStanding` / `get_member_standing` reached their source in [#364](https://github.com/evomedia-net/evo.platform/pull/364) without a version bump, so 0.4.2 named two different APIs: the one published before that change and the one built after it. Every app that consumes the SDK vendors a built artifact rather than resolving it from a registry, so a version that does not change when the surface does is a version an app cannot act on. No behaviour changes with this release; it exists so that an app can state which API it holds ([#368](https://github.com/evomedia-net/evo.platform/pull/368))
+
+### Fixed
+
+- **billing:** **Manage billing** opens the app's own Stripe portal instead of the account default, which on a shared Stripe account was the donations page, with plan switching and address changes switched off. The platform creates each app's portal configuration the first time it is opened and rewrites it from the app's prices on every open, so a customer can switch tier or term, update their details and payment method, see invoices, and cancel at period end. `BILLING_TERMS_URL` and `BILLING_PRIVACY_URL` link terms and privacy pages from it ([#366](https://github.com/evomedia-net/evo.platform/issues/366))
 
 ## v0.0.1.0.40 - 2026-12-11
 

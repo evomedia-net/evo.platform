@@ -191,6 +191,10 @@ export const config = {
     secretKey: process.env.STRIPE_SECRET_KEY,
     webhookSecret: process.env.STRIPE_WEBHOOK_SECRET,
     graceDays: Number(process.env.BILLING_GRACE_DAYS ?? 7),
+    /** Linked from every app's billing portal. Optional: Stripe shows no link
+     *  when unset. */
+    termsUrl: process.env.BILLING_TERMS_URL || undefined,
+    privacyUrl: process.env.BILLING_PRIVACY_URL || undefined,
     /**
      * "test" | "live" | "unset", read from the key's own prefix.
      *
