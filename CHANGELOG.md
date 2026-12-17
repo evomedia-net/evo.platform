@@ -8,6 +8,8 @@ and the release moves them under its version.
 
 ## Unreleased
 
+## v0.0.1.0.43 - 2026-12-17
+
 ### Fixed
 
 - **billing:** `stripe_catalogue.py` sets each product's Stripe tax code. A catalogue product may name a `tax_code`. It is validated with every other fault, sent when the product is created, and set on a product that already exists, which a dry run reports first. Stripe accounts have Managed Payments on by default, and with it on Checkout refuses a product with no tax code. The catalogue never sent one, so every product it built could not be sold, and the first sign was a customer's failed checkout ([#376](https://github.com/evomedia-net/evo.platform/pull/376), closes [#375](https://github.com/evomedia-net/evo.platform/issues/375))
