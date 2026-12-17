@@ -85,6 +85,13 @@ one that charges people:
     python3 platform/scripts/stripe_catalogue.py mine.json          # dry run
     python3 platform/scripts/stripe_catalogue.py mine.json --apply
 
+Give every product a tax_code (txcd_10103001 is software as a service for
+business use). Stripe accounts have Managed Payments on by default, and with
+it on, Checkout refuses a product with no tax code. Nothing earlier fails: the
+catalogue run, the price registration and the readiness check all pass, and the
+first sign is a customer's checkout failing. Naming a code in the catalogue also
+sets it on a product that already exists.
+
 See platform/scripts/catalogue.example.json for the format. The script is
 idempotent — it matches an existing active product by name and an existing
 active price by amount, currency and cadence — so running it twice creates

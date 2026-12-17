@@ -59,8 +59,15 @@ class FakeStripe:
             self.posts.append((path, form))
             self._seq += 1
             created = {"id": f"prod_{self._seq}", "name": form["name"], "active": True}
+            if "tax_code" in form:
+                created["tax_code"] = form["tax_code"]
             self.products.append(created)
             return created
+        if method == "POST" and path.startswith("products/"):
+            self.posts.append((path, form))
+            product = next(p for p in self.products if p["id"] == path.split("/", 1)[1])
+            product.update(form)
+            return product
         if method == "POST" and path == "prices":
             self.posts.append((path, form))
             self._seq += 1
@@ -264,6 +271,68 @@ def test_an_expanded_product_object_matches_too(fake):
     rows = sc.run(TEST_KEY, CATALOGUE, apply=True)
     assert rows[0]["price_id"] == "price_dm"
     assert rows[0]["price_action"] == "exists"
+
+
+# ── Tax codes (#375) ──────────────────────────────────────────────────────
+#
+# Stripe Managed Payments refuses a Checkout for a product with no tax code,
+# and the only place that refusal shows is a customer's failed checkout. The
+# catalogue built every product without one, so every app was unsellable.
+
+SAAS = "txcd_10103001"
+
+
+def _with_tax_code(code=SAAS):
+    taxed = json.loads(json.dumps(CATALOGUE))
+    for product in taxed["products"]:
+        product["tax_code"] = code
+    return taxed
+
+
+@pytest.mark.parametrize("bad", ["10103001", "txcd_1010300", "txcd_101030011", "TXCD_10103001", 10103001, ""])
+def test_a_malformed_tax_code_is_rejected(bad):
+    problems = sc.validate(_with_tax_code(bad))
+    assert problems and all("tax_code" in p for p in problems)
+
+
+def test_a_tax_code_is_optional():
+    assert sc.validate(CATALOGUE) == []
+
+
+def test_a_new_product_is_created_with_its_tax_code(fake):
+    sc.run(TEST_KEY, _with_tax_code(), apply=True)
+    made = [form for path, form in fake.posts if path == "products"]
+    assert [form["tax_code"] for form in made] == [SAAS, SAAS]
+
+
+def test_an_existing_product_without_one_has_it_set(fake):
+    fake.products.append({"id": "prod_dm", "name": "DocketMail", "active": True})
+    rows = sc.run(TEST_KEY, _with_tax_code(), apply=True)
+    assert ("products/prod_dm", {"tax_code": SAAS}) in fake.posts
+    assert rows[0]["product_action"] == "tax code set"
+    assert fake.products[0]["tax_code"] == SAAS
+
+
+def test_a_dry_run_only_reports_the_tax_code_it_would_set(fake):
+    fake.products.append({"id": "prod_dm", "name": "DocketMail", "active": True})
+    rows = sc.run(TEST_KEY, _with_tax_code(), apply=False)
+    assert fake.posts == []
+    assert rows[0]["product_action"] == "would set tax code"
+
+
+def test_a_second_apply_with_tax_codes_calls_nothing(fake):
+    sc.run(TEST_KEY, _with_tax_code(), apply=True)
+    fake.posts.clear()
+    rows = sc.run(TEST_KEY, _with_tax_code(), apply=True)
+    assert fake.posts == []
+    assert {r["product_action"] for r in rows} == {"exists"}
+
+
+def test_no_tax_code_in_the_catalogue_leaves_an_existing_one_alone(fake):
+    fake.products.append({"id": "prod_dm", "name": "DocketMail", "active": True, "tax_code": SAAS})
+    sc.run(TEST_KEY, CATALOGUE, apply=True)
+    assert not [p for p in fake.posts if p[0].startswith("products/")]
+    assert fake.products[0]["tax_code"] == SAAS
 
 
 # ── Paging ─────────────────────────────────────────────────────────────────
