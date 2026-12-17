@@ -8,6 +8,10 @@ and the release moves them under its version.
 
 ## Unreleased
 
+### Changed
+
+- **sdk:** both SDKs are released at 0.5.0. `getMemberStanding` / `get_member_standing` reached their source in [#364](https://github.com/evomedia-net/evo.platform/pull/364) without a version bump, so 0.4.2 named two different APIs: the one published before that change and the one built after it. Every app that consumes the SDK vendors a built artifact rather than resolving it from a registry, so a version that does not change when the surface does is a version an app cannot act on. No behaviour changes with this release; it exists so that an app can state which API it holds ([#PRNUM](https://github.com/evomedia-net/evo.platform/pull/PRNUM))
+
 ## v0.0.1.0.40 - 2026-12-11
 
 ### Added
