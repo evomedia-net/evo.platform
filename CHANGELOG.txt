@@ -15,6 +15,14 @@ Fixed
 
 - billing: stripe_catalogue.py sets each product's Stripe tax code. A catalogue product may name a tax_code. It is validated with every other fault, sent when the product is created, and set on a product that already exists, which a dry run reports first. Stripe accounts have Managed Payments on by default, and with it on Checkout refuses a product with no tax code. The catalogue never sent one, so every product it built could not be sold, and the first sign was a customer's failed checkout (#376 (https://github.com/evomedia-net/evo.platform/pull/376), closes #375 (https://github.com/evomedia-net/evo.platform/issues/375))
 
+v0.0.1.0.42 - 2026-12-17
+------------------------
+
+Fixed
+~~~~~
+
+- auth: a workspace whose trial ended, or whose payment grace closed, can still pay without emailing support. Every app's billing page needs a signed-in session, and the platform refused the sign-in outright, so a customer who did not subscribe during the 3-day trial had no way to subscribe after it. Such a workspace is now lapsed, not suspended: its admins sign in billing-only (billing_only: true in the access token, user.billingOnly in the login answer, billingOnly: true from GET /members/standing), a billing-only session cannot manage members, invites or roles, and the first refresh after the payment lands is a full session. Its other members are refused with a message naming who can fix it. A workspace or app access an operator suspended stays refused for everyone. Both SDKs are released at 0.6.0 with the new field (#373 (https://github.com/evomedia-net/evo.platform/pull/373), closes #371 (https://github.com/evomedia-net/evo.platform/issues/371))
+
 v0.0.1.0.41 - 2026-12-17
 ------------------------
 

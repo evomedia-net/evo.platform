@@ -17,6 +17,11 @@ export class TenantAdminGuard implements CanActivate {
     if (req.user?.tenant_admin !== true || !req.user?.tenant_id) {
       throw new ForbiddenException('Tenant admin required');
     }
+    // A billing-only session (#371) exists to pay and nothing else: it may
+    // not manage members, invites or roles while the workspace is lapsed.
+    if (req.user?.billing_only === true) {
+      throw new ForbiddenException('This workspace must be subscribed first');
+    }
     return true;
   }
 }
