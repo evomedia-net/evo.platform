@@ -15,23 +15,26 @@ import { NextRequest, NextResponse } from "next/server";
 import { requireApiSession } from "@/lib/auth/dal";
 import { isPlatformMode } from "@/lib/platform";
 
-export const MEMBER_SUDO_COOKIE = "evo_member_sudo";
-export const MEMBER_SUDO_PATH = "/api/platform/members";
+import { MEMBER_SUDO_COOKIE, MEMBER_SUDO_PATH, sudoTokenFor } from "@/lib/sudo";
 
-/** Platform mode + app session + sudo cookie, or a ready-to-return response. */
+export { MEMBER_SUDO_COOKIE, MEMBER_SUDO_PATH };
+
+/** Platform mode + app session + a sudo cookie minted for that session's
+ *  member (see lib/sudo.ts), or a ready-to-return response. */
 export async function memberProxyGate(
   req: NextRequest,
 ): Promise<{ token: string; res?: never } | { res: NextResponse; token?: never }> {
   if (!isPlatformMode()) {
     return { res: NextResponse.json({ error: "Not available" }, { status: 404 }) };
   }
+  let session;
   try {
-    await requireApiSession();
+    session = await requireApiSession();
   } catch (res) {
     if (res instanceof Response) return { res: res as NextResponse };
     throw res;
   }
-  const token = req.cookies.get(MEMBER_SUDO_COOKIE)?.value;
+  const token = await sudoTokenFor(req, MEMBER_SUDO_COOKIE, session);
   if (!token) return { res: NextResponse.json({ error: "sudo-required" }, { status: 401 }) };
   return { token };
 }

@@ -12,11 +12,18 @@ import type { NextRequest } from "next/server";
 
 vi.mock("server-only", () => ({}));
 vi.mock("@/lib/auth/dal", () => ({ requireApiSession: vi.fn() }));
-vi.mock("@/lib/platform", () => ({ isPlatformMode: vi.fn(() => true) }));
+vi.mock("@/lib/platform", () => ({ isPlatformMode: vi.fn(() => true), getPlatform: vi.fn() }));
+vi.mock("@/lib/prisma", () => ({ prisma: {} }));
+// The binding rule itself is covered in lib/sudo.test.ts.
+vi.mock("@/lib/sudo", async (original) => ({
+  ...(await original<typeof import("@/lib/sudo")>()),
+  sudoTokenFor: vi.fn(),
+}));
 
 import { requireApiSession } from "@/lib/auth/dal";
 import { isPlatformMode } from "@/lib/platform";
 import { MEMBER_SUDO_COOKIE, memberProxyGate, platformErrorResponse } from "./member-proxy";
+import { sudoTokenFor } from "./sudo";
 
 function req(cookie?: string): NextRequest {
   return {
@@ -28,6 +35,9 @@ beforeEach(() => {
   vi.clearAllMocks();
   vi.mocked(isPlatformMode).mockReturnValue(true);
   vi.mocked(requireApiSession).mockResolvedValue({ userId: "u1", tenantId: "t1", role: "ADMIN", email: "" });
+  vi.mocked(sudoTokenFor).mockImplementation(
+    async (r, cookie) => r.cookies.get(cookie)?.value ?? null,
+  );
 });
 
 describe("memberProxyGate", () => {
@@ -57,6 +67,17 @@ describe("memberProxyGate", () => {
     expect(await missing.res!.json()).toEqual({ error: "sudo-required" });
 
     expect(await memberProxyGate(req("platform-token"))).toEqual({ token: "platform-token" });
+  });
+  it("refuses a sudo cookie that was not minted for this session's member", async () => {
+    vi.mocked(sudoTokenFor).mockResolvedValue(null);
+    const out = await memberProxyGate(req("someone-elses-token"));
+    expect(out.res!.status).toBe(401);
+    expect(await out.res!.json()).toEqual({ error: "sudo-required" });
+    expect(sudoTokenFor).toHaveBeenCalledWith(
+      expect.anything(),
+      MEMBER_SUDO_COOKIE,
+      expect.objectContaining({ userId: "u1", tenantId: "t1" }),
+    );
   });
 });
 

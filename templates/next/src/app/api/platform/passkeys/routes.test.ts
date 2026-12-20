@@ -18,7 +18,16 @@ vi.mock("@/lib/platform", () => ({
   isPlatformMode: vi.fn(),
   defaultWorkspace: vi.fn(),
 }));
-vi.mock("@/lib/prisma", () => ({ prisma: { tenant: { findUnique: vi.fn() } } }));
+vi.mock("@/lib/prisma", () => ({
+  prisma: { tenant: { findUnique: vi.fn() }, user: { findUnique: vi.fn() } },
+}));
+// The binding rule itself is covered in lib/sudo.test.ts; here the gate
+// passes the cookie through unless a test says the token is not this
+// session's.
+vi.mock("@/lib/sudo", async (original) => ({
+  ...(await original<typeof import("@/lib/sudo")>()),
+  sudoTokenFor: vi.fn(),
+}));
 vi.mock("@/lib/rateLimit", () => ({ rateLimit: vi.fn(() => true) }));
 vi.mock("@/lib/auth/dal", () => ({ requireApiSession: vi.fn() }));
 
@@ -26,6 +35,7 @@ import { defaultWorkspace, getPlatform, isPlatformMode } from "@/lib/platform";
 import { prisma } from "@/lib/prisma";
 import { rateLimit } from "@/lib/rateLimit";
 import { requireApiSession } from "@/lib/auth/dal";
+import { sudoTokenFor } from "@/lib/sudo";
 
 import * as list from "./route";
 import * as one from "./[id]/route";
@@ -65,6 +75,9 @@ beforeEach(() => {
   vi.mocked(isPlatformMode).mockReturnValue(true);
   vi.mocked(requireApiSession).mockResolvedValue(session as never);
   vi.mocked(rateLimit).mockReturnValue(true);
+  vi.mocked(sudoTokenFor).mockImplementation(
+    async (r, cookie) => r.cookies.get(cookie)?.value ?? null,
+  );
 });
 
 type Handler = (r: NextRequest, ctx: { params: Promise<{ id: string }> }) => Promise<Response>;
@@ -139,6 +152,17 @@ describe.each([
     const res = await call(req(c.body, { method: c.method, cookie: false }));
     expect(res.status).toBe(401);
     expect(await res.json()).toEqual({ error: "sudo-required" });
+    expect(fn).not.toHaveBeenCalled();
+  });
+
+  it("refuses a sudo cookie that was not minted for this session's member", async () => {
+    vi.mocked(sudoTokenFor).mockResolvedValue(null);
+    const fn = vi.fn();
+    sdk({ [c.sdk]: fn });
+    const res = await call(good());
+    expect(res.status).toBe(401);
+    expect(await res.json()).toEqual({ error: "sudo-required" });
+    expect(sudoTokenFor).toHaveBeenCalledWith(expect.anything(), "evo_sudo", session);
     expect(fn).not.toHaveBeenCalled();
   });
 
