@@ -14,8 +14,8 @@ import { prisma } from "@/lib/prisma";
 import { rateLimit } from "@/lib/rateLimit";
 import { requireApiSession } from "@/lib/auth/dal";
 import { getPlatform, isPlatformMode } from "@/lib/platform";
+import { PASSKEY_SUDO_COOKIE, PASSKEY_SUDO_PATH } from "@/lib/sudo";
 
-const SUDO_COOKIE = "evo_sudo";
 
 export async function POST(req: NextRequest) {
   if (!isPlatformMode()) {
@@ -48,11 +48,11 @@ export async function POST(req: NextRequest) {
       password: parsed.data.password,
     });
     const res = NextResponse.json({ ok: true });
-    res.cookies.set(SUDO_COOKIE, result.accessToken, {
+    res.cookies.set(PASSKEY_SUDO_COOKIE, result.accessToken, {
       httpOnly: true,
       sameSite: "lax",
       secure: process.env.NODE_ENV === "production",
-      path: "/api/platform/passkeys",
+      path: PASSKEY_SUDO_PATH,
       maxAge: 900,
     });
     return res;

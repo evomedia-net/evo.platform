@@ -12,7 +12,12 @@ import { z } from "zod";
 import { prisma } from "@/lib/prisma";
 import { requireApiSession } from "@/lib/auth/dal";
 import { applyMutations, pullChanges } from "@/lib/sync/server";
-import { DEFAULT_PULL_LIMIT, MAX_PULL_LIMIT, type SyncMutation } from "@/lib/sync/protocol";
+import {
+  DEFAULT_PULL_LIMIT,
+  MAX_PULL_LIMIT,
+  WORKSPACE_MISMATCH,
+  type SyncMutation,
+} from "@/lib/sync/protocol";
 
 export const dynamic = "force-dynamic";
 export const runtime = "nodejs";
@@ -27,6 +32,7 @@ const mutationSchema = z.object({
 
 const requestSchema = z.object({
   v: z.literal(2),
+  tenantId: z.string().min(1).max(100),
   clientId: z.string().max(100),
   cursor: z.string().regex(/^\d+$/),
   pullLimit: z.number().int().optional(),
@@ -53,6 +59,15 @@ export async function POST(req: Request) {
       { error: "Invalid sync request", detail: parsed.error.issues },
       { status: 400 },
     );
+  }
+
+  // The browser database these mutations and this cursor came from must be
+  // the session's own workspace. A page left open on another workspace sends
+  // that workspace's queue under this session's cookie; applying it would
+  // write one workspace's rows into the other and answer with rows the page
+  // should never see. Refused before anything is read or written.
+  if (parsed.data.tenantId !== tenantId) {
+    return NextResponse.json({ error: WORKSPACE_MISMATCH }, { status: 409 });
   }
 
   const { cursor, pullLimit, mutations } = parsed.data;

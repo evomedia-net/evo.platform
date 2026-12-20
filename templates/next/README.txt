@@ -72,6 +72,10 @@ Offline-first sync (the flagship)
 - Conflicts: server-receive-order last-write-wins. Deletes are tombstones. Stale clients
   past the GC horizon get resyncRequired and re-pull from scratch.
 - Multi-tab safe (Web Locks), mid-flight edits never clobbered (outbox coalescing).
+- Every sync request names the workspace its browser database belongs to, and the
+  server answers 409 workspace-mismatch unless that is the signed-in workspace. A page
+  left open on one workspace reloads itself once the browser signs in to another, and
+  its queued changes wait for the next sign-in to their own workspace.
 
 Replace the example domain
 --------------------------

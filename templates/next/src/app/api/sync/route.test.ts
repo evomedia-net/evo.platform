@@ -43,7 +43,7 @@ function post(body: unknown, raw?: string): Request {
   });
 }
 
-const base = { v: 2, clientId: "c1", cursor: "0", mutations: [] };
+const base = { v: 2, tenantId: "t1", clientId: "c1", cursor: "0", mutations: [] };
 const applied = { applied: [1, 2], rejected: [] };
 const pulled = {
   projects: [{ id: "p1" }],
@@ -91,6 +91,26 @@ describe("POST /api/sync", () => {
     expect(json.error).toBe("Invalid sync request");
     expect(Array.isArray(json.detail)).toBe(true);
     expect(prisma.$transaction).not.toHaveBeenCalled();
+  });
+
+  it("rejects a request that names no workspace", async () => {
+    const { tenantId: _omitted, ...unbound } = base;
+    const res = await POST(post(unbound));
+    expect(res.status).toBe(400);
+    expect(prisma.$transaction).not.toHaveBeenCalled();
+  });
+
+  it("refuses another workspace's database with 409 before reading or writing anything", async () => {
+    // A page left open on workspace t2, after this browser signed in to t1:
+    // the cookie says t1, the queue and the cursor are t2's.
+    const mutations = [{ seq: 1, table: "project", op: "upsert", id: "p1", data: { name: "Theirs" } }];
+    const res = await POST(post({ ...base, tenantId: "t2", mutations }));
+
+    expect(res.status).toBe(409);
+    expect(await res.json()).toEqual({ error: "workspace-mismatch" });
+    expect(prisma.$transaction).not.toHaveBeenCalled();
+    expect(applyMutations).not.toHaveBeenCalled();
+    expect(pullChanges).not.toHaveBeenCalled();
   });
 
   it("takes the tenant's advisory lock, applies, then pulls with the default limit", async () => {

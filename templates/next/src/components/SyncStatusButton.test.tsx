@@ -121,4 +121,33 @@ describe("SyncStatusButton", () => {
     });
     expect(runSync).toHaveBeenCalledTimes(2);
   });
+  it("reloads a page whose workspace is no longer the one signed in", async () => {
+    const reload = vi.fn();
+    vi.stubGlobal("location", { ...window.location, reload });
+    try {
+      vi.mocked(runSync).mockResolvedValue({
+        kind: "error",
+        message: "Signed in to another workspace. Reload this page.",
+        lastSyncedAt: null,
+        otherWorkspace: true,
+      } as never);
+      renderButton();
+      await waitFor(() => expect(reload).toHaveBeenCalledTimes(1));
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("does not reload for an ordinary sync error", async () => {
+    const reload = vi.fn();
+    vi.stubGlobal("location", { ...window.location, reload });
+    try {
+      vi.mocked(runSync).mockResolvedValue({ kind: "error", message: "HTTP 500", lastSyncedAt: null } as never);
+      renderButton();
+      await screen.findByRole("button", { name: /HTTP 500/ });
+      expect(reload).not.toHaveBeenCalled();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
 });

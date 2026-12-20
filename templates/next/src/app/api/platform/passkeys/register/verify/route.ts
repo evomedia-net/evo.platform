@@ -6,6 +6,7 @@ import { NextRequest, NextResponse } from "next/server";
 import { z } from "zod";
 import { requireApiSession } from "@/lib/auth/dal";
 import { getPlatform, isPlatformMode } from "@/lib/platform";
+import { PASSKEY_SUDO_COOKIE, sudoTokenFor } from "@/lib/sudo";
 
 const schema = z.object({
   credential: z.record(z.string(), z.unknown()),
@@ -17,13 +18,15 @@ export async function POST(req: NextRequest) {
   if (!isPlatformMode()) {
     return NextResponse.json({ error: "Not available" }, { status: 404 });
   }
+  let session;
   try {
-    await requireApiSession();
+    session = await requireApiSession();
   } catch (res) {
     if (res instanceof Response) return res;
     throw res;
   }
-  const token = req.cookies.get("evo_sudo")?.value;
+  // Only a token minted for this session's member; see lib/sudo.ts.
+  const token = await sudoTokenFor(req, PASSKEY_SUDO_COOKIE, session);
   if (!token) return NextResponse.json({ error: "sudo-required" }, { status: 401 });
   const parsed = schema.safeParse(await req.json().catch(() => null));
   if (!parsed.success) {

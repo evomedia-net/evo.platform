@@ -5,19 +5,22 @@
 import { NextRequest, NextResponse } from "next/server";
 import { requireApiSession } from "@/lib/auth/dal";
 import { getPlatform, isPlatformMode } from "@/lib/platform";
+import { PASSKEY_SUDO_COOKIE, sudoTokenFor } from "@/lib/sudo";
 
 /** List the signed-in user's passkeys (requires the sudo cookie). */
 export async function GET(req: NextRequest) {
   if (!isPlatformMode()) {
     return NextResponse.json({ error: "Not available" }, { status: 404 });
   }
+  let session;
   try {
-    await requireApiSession();
+    session = await requireApiSession();
   } catch (res) {
     if (res instanceof Response) return res;
     throw res;
   }
-  const token = req.cookies.get("evo_sudo")?.value;
+  // Only a token minted for this session's member; see lib/sudo.ts.
+  const token = await sudoTokenFor(req, PASSKEY_SUDO_COOKIE, session);
   if (!token) return NextResponse.json({ error: "sudo-required" }, { status: 401 });
   try {
     return NextResponse.json(await getPlatform().listPasskeys(token));
