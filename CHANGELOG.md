@@ -8,6 +8,10 @@ and the release moves them under its version.
 
 ## Unreleased
 
+### Fixed
+
+- **template:** two ways one workspace's data could reach another on a shared browser, both in the Next.js template. **Unlock cookies:** unlocking Members or Passkeys stores a 15-minute platform token in a cookie that outlived sign-out, and the proxies forwarded it for whoever was signed in. An admin of one workspace unlocks Members and signs out; a person from another workspace signs in at the same browser within 15 minutes and could list the first workspace's members and add an admin to it. The proxies now use an unlock token only when it was minted for the signed-in member of the signed-in workspace, and sign-out deletes both cookies. **Sync:** a page left open on workspace A kept syncing after the browser signed in to workspace B. Its queued changes were written into B, and B's projects and tasks were pulled into the page still showing A. Every sync request now names the workspace its browser database belongs to, the server answers `409 workspace-mismatch` unless that is the signed-in workspace, and the page reloads. `tenantId` is now a required field of the sync request, so an app built on the template must ship its client and server together ([#382](https://github.com/evomedia-net/evo.platform/pull/382))
+
 ## v0.0.1.0.43 - 2026-12-17
 
 ### Fixed

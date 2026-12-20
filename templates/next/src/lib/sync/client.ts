@@ -12,12 +12,24 @@
 
 import { getMeta, setMeta, type TenantDatabase } from "@/lib/offline/tenantDb";
 import { deleteApplied, hasPending, snapshotForDrain } from "@/lib/offline/outbox";
-import type { SyncMutation, SyncRequestV2, SyncResponseV2 } from "./protocol";
+import {
+  WORKSPACE_MISMATCH,
+  type SyncMutation,
+  type SyncRequestV2,
+  type SyncResponseV2,
+} from "./protocol";
 
 export type SyncStatus =
   | { kind: "idle"; lastSyncedAt: string | null }
   | { kind: "syncing" }
-  | { kind: "error"; message: string; lastSyncedAt: string | null }
+  | {
+      kind: "error";
+      message: string;
+      lastSyncedAt: string | null;
+      /** The browser is now signed in to a different workspace than this
+       *  page was rendered for. Nothing was sent or pulled; reload. */
+      otherWorkspace?: true;
+    }
   | { kind: "offline"; lastSyncedAt: string | null };
 
 const CURSOR_KEY = "cursor";
@@ -79,7 +91,7 @@ async function syncOnce(db: TenantDatabase): Promise<SyncStatus> {
         data: m.data as SyncMutation["data"],
       }));
 
-      const body: SyncRequestV2 = { v: 2, clientId, cursor, mutations };
+      const body: SyncRequestV2 = { v: 2, tenantId: db.tenantId, clientId, cursor, mutations };
 
       let response: Response;
       try {
@@ -94,6 +106,25 @@ async function syncOnce(db: TenantDatabase): Promise<SyncStatus> {
 
       if (response.status === 401) {
         return { kind: "error", message: "Session expired — sign in again", lastSyncedAt };
+      }
+      if (response.status === 409) {
+        let error: string | undefined;
+        try {
+          error = ((await response.json()) as { error?: string })?.error;
+        } catch {
+          /* ignore */
+        }
+        if (error === WORKSPACE_MISMATCH) {
+          // The queue stays where it is: it belongs to this page's workspace
+          // and is sent the next time that workspace is signed in here.
+          return {
+            kind: "error",
+            message: "Signed in to another workspace. Reload this page.",
+            lastSyncedAt,
+            otherWorkspace: true,
+          };
+        }
+        return { kind: "error", message: error ?? "HTTP 409", lastSyncedAt };
       }
       if (!response.ok) {
         let detail = `HTTP ${response.status}`;

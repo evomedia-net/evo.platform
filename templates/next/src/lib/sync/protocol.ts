@@ -41,6 +41,17 @@ export interface SyncMutation {
 
 export interface SyncRequestV2 {
   v: 2;
+  /**
+   * The workspace whose browser database this request was built from. The
+   * server refuses the request (409, WORKSPACE_MISMATCH) unless it is the
+   * signed-in session's workspace.
+   *
+   * The session cookie is shared by every tab; the database is not. A page
+   * left open on workspace A keeps syncing after the browser signs in to
+   * workspace B, and without this its queued writes were applied to B and
+   * B's rows were pulled into the page still showing A.
+   */
+  tenantId: string;
   /** Stable per-browser UUID, for diagnostics only. */
   clientId: string;
   /** String-encoded BigInt; "0" for a first sync. */
@@ -86,6 +97,9 @@ export interface SyncResponseV2 {
    *  client must wipe its tenant DB and re-pull from "0". */
   resyncRequired: boolean;
 }
+
+/** The 409 error a request for another workspace's database is refused with. */
+export const WORKSPACE_MISMATCH = "workspace-mismatch";
 
 export const DEFAULT_PULL_LIMIT = 1000;
 export const MAX_PULL_LIMIT = 2000;

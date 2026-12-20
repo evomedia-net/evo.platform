@@ -20,7 +20,11 @@ export function SyncStatusButton() {
 
   const sync = useCallback(async () => {
     setStatus({ kind: "syncing" });
-    setStatus(await runSync(db));
+    const next = await runSync(db);
+    setStatus(next);
+    // This page was rendered for a workspace the browser has since left.
+    // Reloading renders the one that is signed in now, with its own data.
+    if (next.kind === "error" && next.otherWorkspace) window.location.reload();
   }, [db]);
 
   useEffect(() => {

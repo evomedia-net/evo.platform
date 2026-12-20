@@ -121,6 +121,33 @@ describe("transport failures", () => {
   });
 });
 
+describe("a page left open on another workspace", () => {
+  it("keeps its queue and replica untouched and asks for a reload", async () => {
+    await db.projects.put({ id: "mine", name: "Mine", status: "Active", updatedAt: "x" });
+    await enqueue(db, { table: "project", rowId: "p1", op: "upsert", data: { name: "A", status: "Active" } });
+    await setMeta(db, "cursor", "7");
+    fetchMock.mockResolvedValue(reply({ error: "workspace-mismatch" }, 409));
+
+    const out = await runSync(db);
+
+    expect(out).toMatchObject({ kind: "error", otherWorkspace: true });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(await db.outbox.count()).toBe(1);
+    expect(await db.projects.count()).toBe(1);
+    expect(await getMeta(db, "cursor")).toBe("7");
+  });
+
+  it("reports any other 409 as a plain error", async () => {
+    fetchMock.mockResolvedValue(reply({ error: "conflict" }, 409));
+    const out = await runSync(db);
+    expect(out).toMatchObject({ kind: "error", message: "conflict" });
+    expect(out).not.toHaveProperty("otherWorkspace");
+
+    fetchMock.mockResolvedValue({ ok: false, status: 409, json: async () => { throw new Error("x"); } } as unknown as Response);
+    expect(await runSync(db)).toMatchObject({ kind: "error", message: "HTTP 409" });
+  });
+});
+
 describe("push", () => {
   it("sends pending mutations with the cursor and a stable client id, then clears them", async () => {
     await enqueue(db, { table: "project", rowId: "p1", op: "upsert", data: { name: "A", status: "Active" } });
@@ -131,7 +158,7 @@ describe("push", () => {
 
     expect(fetchMock).toHaveBeenCalledWith("/api/sync", expect.objectContaining({ method: "POST" }));
     const body = sentBody();
-    expect(body).toMatchObject({ v: 2, cursor: "0" });
+    expect(body).toMatchObject({ v: 2, cursor: "0", tenantId: db.tenantId });
     expect(body.mutations).toEqual([
       { seq: 1, table: "project", op: "upsert", id: "p1", data: { name: "A", status: "Active" } },
     ]);
