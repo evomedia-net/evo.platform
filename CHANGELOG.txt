@@ -13,7 +13,7 @@ Unreleased
 Fixed
 ~~~~~
 
-- template: Create your company workspace on the sign-in page is a full-width button under "No account yet?", set apart from the sign-in controls by a rule. It was a small text link (PR_PLACEHOLDER)
+- template: Create your company workspace on the sign-in page is a full-width button under "No account yet?", set apart from the sign-in controls by a rule. It was a small text link (#389 (https://github.com/evomedia-net/evo.platform/pull/389))
 
 v0.0.1.0.46 - 2026-12-21
 ------------------------
