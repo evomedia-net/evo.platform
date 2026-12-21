@@ -266,6 +266,16 @@ details.fold details.fold { margin-top: 12px; }
   bottom: auto; top: calc(100% + 2px);
   border-top-color: transparent; border-bottom-color: var(--tip-bg);
 }
+/* data-tip-align="end": the bubble lines up with the control's right edge
+   instead of centring on it. A centred tip on a control at the window's right
+   edge ran past it, the page grew a horizontal scrollbar for as long as the
+   pointer stayed, and the whole header jumped left (Sign out). */
+[data-tip-align="end"]:hover::after, [data-tip-align="end"]:focus-visible::after {
+  left: auto; right: 0; transform: none;
+}
+[data-tip-align="end"]:hover::before, [data-tip-align="end"]:focus-visible::before {
+  left: auto; right: 12px; transform: none;
+}
 
 /* Sign in + Forgot password sit on one row; recovery is an action, so it is
    a button like everything else that acts (fleet UI standard). */

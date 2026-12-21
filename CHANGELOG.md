@@ -10,6 +10,7 @@ and the release moves them under its version.
 
 ### Fixed
 
+- **console:** hovering Sign out no longer shifts the header left. Its tooltip was centred on the button, ran past the window's right edge and gave the page a horizontal scrollbar while the pointer stayed. The header tooltips now line up with the button's right edge ([#387](https://github.com/evomedia-net/evo.platform/pull/387))
 - **template:** the signup form asks for the password twice. It had one password box, so a typo there became the new workspace's admin password and the first sign-in failed with no clue why. A second **Confirm password** box is checked by the signup action, which answers "Passwords don't match" before anything is created, the same way the reset and change-password forms already did ([#386](https://github.com/evomedia-net/evo.platform/pull/386))
 
 ## v0.0.1.0.45 - 2026-12-21
