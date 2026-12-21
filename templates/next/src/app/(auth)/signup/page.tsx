@@ -86,6 +86,13 @@ export default function SignupPage() {
         <p className="mt-1 text-xs text-zinc-400">{PASSWORD_RULES_TEXT}</p>
       </div>
 
+      <div>
+        <label htmlFor="confirm" className="block text-sm font-medium text-zinc-700 mb-1">
+          Confirm password
+        </label>
+        <PasswordInput id="confirm" name="confirm" autoComplete="new-password" />
+      </div>
+
       {state.error && (
         <p className="text-sm text-red-600" role="alert">
           {state.error}
