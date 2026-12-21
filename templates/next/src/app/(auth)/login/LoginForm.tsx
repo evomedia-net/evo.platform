@@ -164,12 +164,17 @@ export default function LoginForm({ platformMode }: { platformMode: boolean }) {
           </Link>
         </p>
       )}
-      <p className="text-sm text-zinc-500 text-center">
-        No account?{" "}
-        <Link href="/signup" className="text-blue-600 hover:underline">
+      {/* Sign-up is a button, not a text link, set apart by a rule so it
+          doesn't read as another way to sign in. */}
+      <div className="border-t border-zinc-200 pt-4 space-y-2 text-center">
+        <p className="text-sm text-zinc-500">No account yet?</p>
+        <Link
+          href="/signup"
+          className="block w-full rounded-lg border border-zinc-300 py-2 text-sm font-medium text-zinc-700 hover:bg-zinc-50"
+        >
           Create your company workspace
         </Link>
-      </p>
+      </div>
     </form>
   );
 }
