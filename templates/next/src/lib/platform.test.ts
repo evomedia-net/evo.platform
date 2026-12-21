@@ -77,6 +77,7 @@ const tenantRows = (rows: {
 
 beforeEach(() => {
   vi.clearAllMocks();
+  vi.unstubAllEnvs();
   // The usual case: this platform workspace has signed in before, so a local
   // row already carries its id.
   tenantRows({ byPlatformId: { "pt-1": { id: "tenant-b", platformTenantId: "pt-1" } } });
@@ -185,7 +186,8 @@ describe("provisionFromPlatform", () => {
       expect(out?.tenantId).toBe("tenant-new");
     });
 
-    it("stamps the id on a row made before the id was recorded", async () => {
+    it("stamps the id on a row made before the id was recorded, when the operator lists its slug", async () => {
+      vi.stubEnv("PLATFORM_ADOPT_SLUGS", "other, Acme ");
       verifyToken.mockResolvedValue(claims("pt-9"));
       tenantRows({ bySlug: { acme: { id: "tenant-legacy", platformTenantId: null } } });
       vi.mocked(prisma.tenant.update).mockResolvedValue({ id: "tenant-legacy" } as never);
@@ -199,6 +201,29 @@ describe("provisionFromPlatform", () => {
       expect(prisma.tenant.create).not.toHaveBeenCalled();
       expect(out?.tenantId).toBe("tenant-legacy");
     });
+
+    // Anyone can pick a slug at platform signup. A row with no platform id
+    // is whoever's slug matches first, unless the operator says otherwise.
+    it.each([undefined, "", "other,acme-two"])(
+      "refuses a row with no platform id whose slug is not listed (%s), and writes nothing",
+      async (listed) => {
+        if (listed !== undefined) vi.stubEnv("PLATFORM_ADOPT_SLUGS", listed);
+        verifyToken.mockResolvedValue(claims("pt-9"));
+        tenantRows({ bySlug: { acme: { id: "tenant-legacy", platformTenantId: null } } });
+        const logged = vi.spyOn(console, "error").mockImplementation(() => {});
+
+        const out = await provisionFromPlatform(login);
+
+        expect(out).toBeNull();
+        expect(prisma.tenant.update).not.toHaveBeenCalled();
+        expect(prisma.tenant.create).not.toHaveBeenCalled();
+        expect(prisma.user.upsert).not.toHaveBeenCalled();
+        expect(logged).toHaveBeenCalledTimes(1);
+        expect(logged.mock.calls[0]![0]).toContain('slug "acme"');
+        expect(logged.mock.calls[0]![0]).toContain("PLATFORM_ADOPT_SLUGS");
+        logged.mockRestore();
+      },
+    );
 
     // The regression. The row under this slug belongs to a different platform
     // workspace, one that has since been purged, and its slug chosen again.
