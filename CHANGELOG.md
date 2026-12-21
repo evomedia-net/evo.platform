@@ -8,6 +8,8 @@ and the release moves them under its version.
 
 ## Unreleased
 
+## v0.0.1.0.46 - 2026-12-21
+
 ### Fixed
 
 - **console:** hovering Sign out no longer shifts the header left. Its tooltip was centred on the button, ran past the window's right edge and gave the page a horizontal scrollbar while the pointer stayed. The header tooltips now line up with the button's right edge ([#387](https://github.com/evomedia-net/evo.platform/pull/387))
