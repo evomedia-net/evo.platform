@@ -10,7 +10,7 @@ and the release moves them under its version.
 
 ### Fixed
 
-- **template:** the signup form asks for the password twice. It had one password box, so a typo there became the new workspace's admin password and the first sign-in failed with no clue why. A second **Confirm password** box is checked by the signup action, which answers "Passwords don't match" before anything is created, the same way the reset and change-password forms already did (PR_PLACEHOLDER)
+- **template:** the signup form asks for the password twice. It had one password box, so a typo there became the new workspace's admin password and the first sign-in failed with no clue why. A second **Confirm password** box is checked by the signup action, which answers "Passwords don't match" before anything is created, the same way the reset and change-password forms already did ([#386](https://github.com/evomedia-net/evo.platform/pull/386))
 
 ## v0.0.1.0.45 - 2026-12-21
 
