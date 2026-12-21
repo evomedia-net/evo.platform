@@ -99,9 +99,9 @@ export class AccountFlowsService {
     // workspace to offer someone who only knows they are an admin — without
     // this their reset mail is silently never sent. Only ever one candidate:
     // ambiguity must not pick an account on the user's behalf. Reset is safe
-    // to widen this way because the link goes to the address that owns it;
-    // login deliberately does NOT, since the session it mints carries tenant
-    // claims that must be chosen explicitly.
+    // to widen this way because the link goes to the address that owns it.
+    // Console login applies the same rule (AuthService.login), so a password
+    // reset from a blank Workspace box can actually be used to sign in.
     const admins = await this.prisma.user.findMany({
       where: { email, deletedAt: null, isPlatformAdmin: true },
       take: 2,
