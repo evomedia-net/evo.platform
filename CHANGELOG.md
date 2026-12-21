@@ -8,6 +8,8 @@ and the release moves them under its version.
 
 ## Unreleased
 
+## v0.0.1.0.45 - 2026-12-21
+
 ### Fixed
 
 - **auth:** a platform admin whose account lives in a workspace can sign in to the console with the Workspace box blank. Password reset already found that account from a blank box, so the reset succeeded and the new password was then refused as "Invalid credentials" until the workspace was typed. Console sign-in now uses the same rule as reset: platform admins only, only when exactly one workspace holds an admin with that email, and never for an app sign-in (which always names its workspace). The password, mailbox and workspace checks are unchanged ([#384](https://github.com/evomedia-net/evo.platform/pull/384))
