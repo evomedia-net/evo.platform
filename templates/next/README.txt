@@ -35,7 +35,8 @@ A workspace is platformTenantId, not its slug. The platform frees a slug when it
 workspace is purged, and a later signup may choose it, so a slug match alone says nothing
 about whose data a local row holds. A sign-in is matched to the local Tenant on the
 access token's tenant_id. The slug is used only to create the row on a workspace's
-first sign-in, or to stamp the id on a row made before the column existed.
+first sign-in, or to stamp the id on a row made before the column existed when you
+have listed that slug in PLATFORM_ADOPT_SLUGS.
 
 If the slug is already bound to a different platform workspace, the sign-in is refused
 and the server logs one line starting [platform] sign-in refused, naming the slug, the
@@ -43,9 +44,17 @@ local tenant and both ids. Nothing is adopted or renamed for you, because the ol
 data is yours to decide on. To let the new workspace in, delete the old local Tenant
 row and its data, or give it another slug; the next sign-in then creates a fresh row.
 
-Rows from before the column carry no id until their workspace next signs in. If a
-workspace was purged on the platform before that, stamp or retire its local row by hand
-rather than leave it for the slug's next owner to claim.
+A local workspace with no platform id is adopted only when you list its slug. Such a
+row comes from before the column existed, or from a standalone app moving to platform
+mode. Platform signup lets anyone choose a slug, so adopting on a slug match alone gave
+the row, and everything stored under it, to whoever registered that slug first. Set
+PLATFORM_ADOPT_SLUGS to the slugs you know are the same workspace on both sides,
+comma-separated (PLATFORM_ADOPT_SLUGS=acme,northwind). The next sign-in under a listed
+slug stamps the row with the platform id, and from then on only that platform workspace
+matches it; the slug can come off the list afterwards. A sign-in under an unlisted slug
+is refused and logs [platform] sign-in refused, naming the slug, the local tenant and
+the setting. To find the rows this applies to:
+SELECT slug, name FROM "Tenant" WHERE "platformTenantId" IS NULL;
 
 An open session follows the platform, not only the sign-in. The local rows record
 what the platform said when the member signed in. So that a member deactivated on the

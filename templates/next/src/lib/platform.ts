@@ -40,6 +40,20 @@ export function defaultWorkspace(): string | undefined {
 }
 
 /**
+ * Slugs of local workspaces with no platform id that a platform sign-in may
+ * adopt: PLATFORM_ADOPT_SLUGS, comma-separated. Empty by default, so nothing
+ * is adopted unless the operator says which rows are whose.
+ */
+function adoptableSlugs(): Set<string> {
+  return new Set(
+    (process.env.PLATFORM_ADOPT_SLUGS ?? "")
+      .split(",")
+      .map((s) => s.trim().toLowerCase())
+      .filter(Boolean),
+  );
+}
+
+/**
  * The local workspace for a platform workspace, matched on the platform's
  * workspace id and never on the slug alone.
  *
@@ -48,7 +62,7 @@ export function defaultWorkspace(): string | undefined {
  * Matching on the slug bound that new workspace to the row the old one left
  * behind, with everything stored under it. So the slug is consulted only when
  * no row carries the id yet, and only to create a row or to stamp one made
- * before the id was recorded. A slug already bound to a different platform
+ * before the id was recorded that the operator has listed. A slug already bound to a different platform
  * workspace is refused: adopting it is the bug, and renaming or deleting the
  * old row is a decision about someone's data that belongs to the operator.
  */
@@ -63,8 +77,21 @@ async function resolveTenant(platformTenantId: string, slug: string, name: strin
     return prisma.tenant.create({ data: { slug, name, platformTenantId } });
   }
   if (sameSlug.platformTenantId === null) {
-    // A row from before the id was recorded (or a standalone workspace moving
-    // to platform mode). The first sign-in under its slug claims it.
+    // A row from before the id was recorded, or a standalone workspace moving
+    // to platform mode. Nothing ties it to the platform workspace signing in
+    // except the slug, and anyone can pick a slug at signup: adopting on the
+    // match alone gave the row, and the data under it, to whoever registered
+    // its slug first. So it is adopted only when the operator has named the
+    // slug in PLATFORM_ADOPT_SLUGS, which says "this row is that workspace".
+    if (!adoptableSlugs().has(slug)) {
+      console.error(
+        `[platform] sign-in refused: slug "${slug}" belongs to local tenant ${sameSlug.id}, ` +
+          `which has no platform workspace id, and this sign-in carries ${platformTenantId}. ` +
+          `If they are the same workspace, add the slug to PLATFORM_ADOPT_SLUGS and ` +
+          `sign in again (template README, "Platform mode").`,
+      );
+      return null;
+    }
     return prisma.tenant.update({
       where: { id: sameSlug.id },
       data: { name, platformTenantId },
