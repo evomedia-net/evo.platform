@@ -82,11 +82,22 @@ beforeEach(() => {
 });
 
 describe("signup", () => {
-  const good = { company: "Acme Widgets", email: "Owner@Acme.Example", password: STRONG };
+  const good = {
+    company: "Acme Widgets",
+    email: "Owner@Acme.Example",
+    password: STRONG,
+    confirm: STRONG,
+  };
 
   it("rejects bad input before touching anything", async () => {
     const res = await signup(state, form({ ...good, company: "A" }));
     expect(res.error).toMatch(/at least 2 characters/);
+    expect(prisma.user.findFirst).not.toHaveBeenCalled();
+  });
+
+  it("refuses when the two passwords differ, before touching anything", async () => {
+    const res = await signup(state, form({ ...good, confirm: `${STRONG}x` }));
+    expect(res.error).toBe("Passwords don't match");
     expect(prisma.user.findFirst).not.toHaveBeenCalled();
   });
 

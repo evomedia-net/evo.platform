@@ -46,6 +46,7 @@ async function fillIn(user: ReturnType<typeof userEvent.setup>) {
   await user.type(field("company"), "Acme Widgets");
   await user.type(field("email"), "owner@acme.example");
   await user.type(field("password"), STRONG);
+  await user.type(field("confirm"), STRONG);
 }
 
 beforeEach(() => {
@@ -60,7 +61,7 @@ describe("the signup form", () => {
     expect(screen.getByText(PASSWORD_RULES_TEXT)).toBeTruthy();
     expect(field("password").minLength).toBe(PASSWORD_MIN_LENGTH);
     expect(field("password").type).toBe("password");
-    expect(screen.getByRole("button", { name: "Show password" })).toBeTruthy();
+    expect(screen.getAllByRole("button", { name: "Show password" })).toHaveLength(2);
   });
 
   // #208: someone who just found they have no account should not be asked
@@ -83,7 +84,7 @@ describe("the signup form", () => {
     );
   });
 
-  it("submits the three fields to the action", async () => {
+  it("submits the four fields to the action", async () => {
     const user = userEvent.setup();
     render(<SignupPage />);
     await fillIn(user);
@@ -94,6 +95,14 @@ describe("the signup form", () => {
     expect(form.get("company")).toBe("Acme Widgets");
     expect(form.get("email")).toBe("owner@acme.example");
     expect(form.get("password")).toBe(STRONG);
+    expect(form.get("confirm")).toBe(STRONG);
+  });
+
+  it("asks for the password twice", () => {
+    render(<SignupPage />);
+    expect(screen.getByLabelText("Confirm password")).toBeTruthy();
+    expect(field("confirm").type).toBe("password");
+    expect(field("confirm").autocomplete).toBe("new-password");
   });
 
   it("shows the action's error and keeps the form up", async () => {

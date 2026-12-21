@@ -32,6 +32,10 @@ const signupSchema = z.object({
   // NIST/OWASP Standard — same policy in platform mode, enforced server-side
   // by the platform's DTOs; this keeps the standalone path identical.
   password: newPassword(),
+  confirm: z.string(),
+}).refine((v) => v.password === v.confirm, {
+  message: "Passwords don't match",
+  path: ["confirm"],
 });
 
 const loginSchema = z.object({
@@ -60,6 +64,7 @@ export async function signup(_prev: AuthFormState, formData: FormData): Promise<
     company: formData.get("company"),
     email: formData.get("email"),
     password: formData.get("password"),
+    confirm: formData.get("confirm"),
   });
   if (!parsed.success) {
     return { error: parsed.error.issues[0]?.message ?? "Invalid input" };
