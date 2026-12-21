@@ -40,7 +40,7 @@ describe('AuthService.login', () => {
 
   let prisma: {
     tenant: { findFirst: jest.Mock };
-    user: { findFirst: jest.Mock };
+    user: { findFirst: jest.Mock; findMany: jest.Mock };
     refreshToken: { create: jest.Mock };
     app: { findFirst: jest.Mock };
     appTenant: { findUnique: jest.Mock };
@@ -52,7 +52,7 @@ describe('AuthService.login', () => {
   beforeEach(() => {
     prisma = {
       tenant: { findFirst: jest.fn().mockResolvedValue(tenant) },
-      user: { findFirst: jest.fn().mockResolvedValue(user) },
+      user: { findFirst: jest.fn().mockResolvedValue(user), findMany: jest.fn().mockResolvedValue([]) },
       refreshToken: { create: jest.fn().mockResolvedValue({}) },
       app: { findFirst: jest.fn().mockResolvedValue({ id: 'a1', clientId: 'app_demo' }) },
       appTenant: { findUnique: jest.fn().mockResolvedValue(enabledAccess) },
@@ -143,6 +143,59 @@ describe('AuthService.login', () => {
     await expect(
       svc.login({ tenantSlug: 'ghost', email: 'owner@acme.example', password: 'correct-password' }),
     ).rejects.toBeInstanceOf(UnauthorizedException);
+  });
+
+  describe('blank workspace (console sign-in)', () => {
+    const admin = { ...user, isPlatformAdmin: true, tenant };
+
+    it('finds a platform admin whose account lives in a workspace, as reset does', async () => {
+      prisma.user.findFirst.mockResolvedValue(null);
+      prisma.user.findMany.mockResolvedValue([admin]);
+      const result = await svc.login({ email: 'OWNER@acme.example', password: 'correct-password' });
+      const claims = keys.verify<Record<string, unknown>>(result.accessToken);
+      expect(claims.tenant_slug).toBe('acme');
+      expect(prisma.user.findMany).toHaveBeenCalledWith(
+        expect.objectContaining({
+          where: expect.objectContaining({ email: 'owner@acme.example', isPlatformAdmin: true }),
+        }),
+      );
+    });
+
+    it('still checks the password', async () => {
+      prisma.user.findFirst.mockResolvedValue(null);
+      prisma.user.findMany.mockResolvedValue([admin]);
+      await expect(
+        svc.login({ email: 'owner@acme.example', password: 'wrong' }),
+      ).rejects.toBeInstanceOf(UnauthorizedException);
+    });
+
+    it('refuses when more than one workspace holds an admin with that email', async () => {
+      prisma.user.findFirst.mockResolvedValue(null);
+      prisma.user.findMany.mockResolvedValue([admin, { ...admin, id: 'u2', tenantId: 't2' }]);
+      await expect(
+        svc.login({ email: 'owner@acme.example', password: 'correct-password' }),
+      ).rejects.toBeInstanceOf(UnauthorizedException);
+    });
+
+    it('does not widen an app login or a login that names a workspace', async () => {
+      prisma.user.findFirst.mockResolvedValue(null);
+      prisma.user.findMany.mockResolvedValue([admin]);
+      await expect(
+        svc.login({ email: 'owner@acme.example', password: 'correct-password', clientId: 'app_demo' }),
+      ).rejects.toBeInstanceOf(UnauthorizedException);
+      await expect(
+        svc.login({ tenantSlug: 'acme', email: 'owner@acme.example', password: 'correct-password' }),
+      ).rejects.toBeInstanceOf(UnauthorizedException);
+      expect(prisma.user.findMany).not.toHaveBeenCalled();
+    });
+
+    it('still refuses an admin of a suspended workspace', async () => {
+      prisma.user.findFirst.mockResolvedValue(null);
+      prisma.user.findMany.mockResolvedValue([{ ...admin, tenant: { ...tenant, status: 'SUSPENDED' } }]);
+      await expect(
+        svc.login({ email: 'owner@acme.example', password: 'correct-password' }),
+      ).rejects.toBeInstanceOf(ForbiddenException);
+    });
   });
 
   // App enablement: a login scoped to an app requires an enabled AppTenant row

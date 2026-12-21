@@ -58,10 +58,35 @@ export class AuthService {
       if (!tenant) throw new UnauthorizedException('Invalid credentials');
     }
 
-    const user = await this.prisma.user.findFirst({
+    let user = await this.prisma.user.findFirst({
       where: { tenantId: tenant?.id ?? null, email: dto.email.toLowerCase(), deletedAt: null },
       include: { roles: { include: { role: { include: { app: true } } } } },
     });
+    // Console sign-in with the Workspace box blank: a platform admin's row may
+    // live inside a workspace. Password reset already finds that row from a
+    // blank box (AccountFlowsService.findByEmail), so without the same rule
+    // here a reset "succeeds" and the new password is then refused as
+    // invalid. Same narrowing as reset: platform admins only, and only when
+    // exactly one row matches, so the workspace is never guessed between
+    // candidates. App logins (clientId) always name their workspace and are
+    // not widened.
+    if (!user && !dto.tenantSlug && !dto.clientId) {
+      const admins = await this.prisma.user.findMany({
+        where: {
+          email: dto.email.toLowerCase(),
+          deletedAt: null,
+          isPlatformAdmin: true,
+          tenantId: { not: null },
+        },
+        include: { roles: { include: { role: { include: { app: true } } } }, tenant: true },
+        take: 2,
+      });
+      if (admins.length === 1 && admins[0].tenant && !admins[0].tenant.deletedAt) {
+        const { tenant: home, ...row } = admins[0];
+        user = row;
+        tenant = home;
+      }
+    }
     // One bcrypt compare on every path, so an unknown address costs the same
     // as a wrong password and timing does not answer "does this account
     // exist?". The tenant's suspension is checked in completeLogin, after the
