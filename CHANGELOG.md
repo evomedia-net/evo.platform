@@ -8,6 +8,8 @@ and the release moves them under its version.
 
 ## Unreleased
 
+## v0.0.1.0.47 - 2026-12-25
+
 ### Fixed
 
 - **template:** **Create your company workspace** on the sign-in page is a full-width button under "No account yet?", set apart from the sign-in controls by a rule. It was a small text link ([#389](https://github.com/evomedia-net/evo.platform/pull/389))
