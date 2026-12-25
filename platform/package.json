@@ -51,7 +51,7 @@
     "stripe": "^23.4.0"
   },
   "devDependencies": {
-    "@nestjs/cli": "^12.0.15",
+    "@nestjs/cli": "^12.1.0",
     "@nestjs/schematics": "^12.0.17",
     "@nestjs/testing": "^12.7.4",
     "@types/jest": "^30.0.0",
@@ -59,7 +59,7 @@
     "@types/node": "^26.6.12",
     "@types/nodemailer": "^8.0.2",
     "jest": "^30.5.2",
-    "prisma": "^7.10.1",
+    "prisma": "^8.0.1",
     "ts-jest": "^29.4.15",
     "tsx": "^4.23.16",
     "typescript": "^6.0.3"
