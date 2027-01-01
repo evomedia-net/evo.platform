@@ -61,8 +61,27 @@ updates:
     # Only version updates are ignored. A security advisory in TypeScript
     # would still arrive, which is the point of leaving the security group
     # untouched above.
+    #
+    # Prisma majors are held until the move to Prisma 8 is done as a project.
+    #
+    # Prisma 8 is a rewrite, not a bump. Its CLI has no `prisma generate`, so
+    # `npm ci` fails in postinstall, and there is no @prisma/client 8: the
+    # bot can only raise the CLI, leaving it mismatched with the client. Moving
+    # means rewriting every query and replacing the migration history and the
+    # `migrate deploy` step in platform/Dockerfile.
+    #
+    # templates/next also cannot move yet: @auth/prisma-adapter needs
+    # @prisma/client, which Prisma 8 replaces.
+    #
+    # REMOVE THIS when that migration starts. To see whether the adapter has
+    # caught up: `npm view @auth/prisma-adapter peerDependencies`. Prisma 7
+    # minors and patches still arrive in the group below.
     ignore:
       - dependency-name: typescript
+        update-types: ["version-update:semver-major"]
+      - dependency-name: prisma
+        update-types: ["version-update:semver-major"]
+      - dependency-name: "@prisma/*"
         update-types: ["version-update:semver-major"]
     groups:
       npm-version-updates:
