@@ -44,7 +44,7 @@
     "dotenv": "^18.0.10",
     "helmet": "^9.0.0",
     "jsonwebtoken": "^9.0.2",
-    "nodemailer": "^10.6.10",
+    "nodemailer": "^11.4.1",
     "pg": "^8.23.1",
     "reflect-metadata": "^0.2.2",
     "rxjs": "^7.8.1",
