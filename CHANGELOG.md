@@ -8,6 +8,8 @@ and the release moves them under its version.
 
 ## Unreleased
 
+## v0.0.1.0.50 - 2027-01-01
+
 ### Added
 
 - **auth:** the signing key can be replaced without signing anyone out. Public keys in `KEYS_DIR/additional/` are published and accepted beside the signing key, so the next key can be known to every app before it signs, and the previous one can stay until its last token expires. The signing key may now be EC P-384 as well as RSA. An existing installation keeps its key and its key id. Steps are in docs/INSTALL.md
