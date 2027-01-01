@@ -54,4 +54,24 @@ describe('JwksCache', () => {
       global.fetch = saved;
     }
   });
+
+  it('ties each key to the algorithm its own type allows', async () => {
+    const p384 = generateKeyPairSync('ec', { namedCurve: 'P-384' }).publicKey;
+    const ecJwk = { ...(p384.export({ format: 'jwk' }) as object), kid: 'k2', alg: 'HS256' };
+    const cache = new JwksCache(URL, 60_000, fetchWith(200, { keys: [jwk, ecJwk] }));
+    expect((await cache.getKey('k1')).alg).toBe('RS256');
+    expect((await cache.getKey('k2')).alg).toBe('ES384'); // not what the document claims
+  });
+
+  it('skips key types it cannot use and keeps the rest', async () => {
+    const p256 = generateKeyPairSync('ec', { namedCurve: 'P-256' }).publicKey;
+    const unusable = [
+      { ...(p256.export({ format: 'jwk' }) as object), kid: 'p256' },
+      { kty: 'FUTURE', kid: 'future' },
+    ];
+    const cache = new JwksCache(URL, 60_000, fetchWith(200, { keys: [...unusable, jwk] }));
+    expect(await cache.getPem('k1')).toContain('BEGIN PUBLIC KEY');
+    await expect(cache.getKey('p256')).rejects.toBeInstanceOf(TokenError);
+    await expect(cache.getKey('future')).rejects.toBeInstanceOf(TokenError);
+  });
 });

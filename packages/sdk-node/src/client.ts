@@ -60,11 +60,11 @@ export class EvoPlatform {
     if (!decoded || typeof decoded === 'string') throw new TokenError('Malformed token');
     const kid = decoded.header.kid;
     if (!kid) throw new TokenError('Token has no kid header');
-    const pem = await this.jwks.getPem(kid);
+    const key = await this.jwks.getKey(kid);
     let claims: Claims;
     try {
-      claims = jwt.verify(token, pem, {
-        algorithms: ['RS256'],
+      claims = jwt.verify(token, key.pem, {
+        algorithms: [key.alg],
         issuer: this.issuer,
       }) as unknown as Claims;
     } catch (err) {

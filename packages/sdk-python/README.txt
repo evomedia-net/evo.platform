@@ -152,5 +152,5 @@ Tests
     pip install -e .[dev]
     pytest
 
-Token tests sign real RS256 JWTs against a generated key and serve a real
+Token tests sign real RS256 and ES384 JWTs against generated keys and serve a real
 JWKS through a mock transport — no verification step is stubbed.

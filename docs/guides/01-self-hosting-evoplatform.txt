@@ -33,7 +33,7 @@ Before you start
 
 | You need | Version | How to check |
 |---|---|---|
-| Node.js | 20 or newer (22 LTS recommended) | node --version |
+| Node.js | 24 or newer | node --version |
 | npm | ships with Node | npm --version |
 | Docker + Docker Compose | any recent release | docker --version |
 | git | any recent release | git --version |
@@ -332,7 +332,7 @@ Configuration reference
 | PORT | 8200 | Port the service listens on |
 | DATABASE_URL | compose Postgres | Where the database is |
 | SECRET_KEY | — set this | Encrypts stored SMTP passwords |
-| KEYS_DIR | ./keys | Where the signing keypair lives |
+| KEYS_DIR | ./keys | Where the signing keypair lives. To replace it without signing anyone out, see Replacing the signing key (../INSTALL.md#replacing-the-signing-key) |
 | JWT_ISSUER | evoplatform | Issuer name stamped into tokens |
 | ACCESS_TOKEN_TTL_SEC | 900 | How long a login token lasts (15 min) |
 | REFRESH_TOKEN_TTL_DAYS | 30 | How long a session can be renewed |
@@ -346,7 +346,8 @@ Configuration reference
 
 How email settings are chosen, in order: the tenant's own SMTP config, then
 the platform-wide config, then the SMTP_* values above. The first one that
-exists wins.
+exists wins. A mail server that needs a username must offer TLS, or the send
+fails.
 
 Troubleshooting
 ---------------

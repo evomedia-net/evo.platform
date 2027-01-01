@@ -23,7 +23,7 @@ import httpx
 import jwt as pyjwt
 
 from .errors import ConfigError, PlatformError, TokenError
-from .jwks import JwksCache
+from .jwks import JwksCache, algorithm_for
 
 DEFAULT_TIMEOUT_SECONDS = 15.0
 
@@ -79,7 +79,7 @@ class EvoPlatform:
         key = self._jwks.get_key(kid)
         try:
             claims: dict[str, Any] = pyjwt.decode(
-                token, key=key, algorithms=["RS256"], issuer=self._issuer
+                token, key=key, algorithms=[algorithm_for(key)], issuer=self._issuer
             )
         except pyjwt.PyJWTError as exc:
             raise TokenError(str(exc)) from exc

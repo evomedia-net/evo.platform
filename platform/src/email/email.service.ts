@@ -101,6 +101,10 @@ export class EmailService {
       host: smtp.host,
       port: smtp.port,
       secure: smtp.secure,
+      // A server that wants a password gets it over TLS or not at all: without
+      // this, a server that offers no STARTTLS is sent the password in the
+      // clear. A relay with no password (the Mailpit dev sink) is unaffected.
+      requireTLS: !smtp.secure && Boolean(smtp.username),
       auth: smtp.username ? { user: smtp.username, pass: smtp.password ?? '' } : undefined,
     });
     const info = await transport.sendMail({
