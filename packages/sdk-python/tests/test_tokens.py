@@ -17,7 +17,7 @@ import uuid
 import httpx
 import jwt as pyjwt
 import pytest
-from cryptography.hazmat.primitives.asymmetric import rsa
+from cryptography.hazmat.primitives.asymmetric import ec, rsa
 
 from evoplatform_sdk import ConfigError, EvoPlatform, TokenError
 
@@ -222,3 +222,43 @@ def test_unknown_kid_refetches_at_most_once_per_interval():
     with pytest.raises(TokenError):
         cache.get_key("rotated")
     assert calls["n"] == 3
+
+
+def _ec_jwk(key, kid: str) -> dict:
+    import json
+
+    return {**json.loads(pyjwt.algorithms.ECAlgorithm.to_jwk(key.public_key())), "kid": kid}
+
+
+def test_a_p384_key_beside_the_rsa_key_verifies_as_es384():
+    key = ec.generate_private_key(ec.SECP384R1())
+    server = JwksServer()
+    server.keys.append(_ec_jwk(key, "ec-1"))
+    p = make_platform(server)
+    payload = {"iss": "evoplatform", "sub": "u1", "app": "app_sp", "exp": int(time.time()) + 300}
+    token = pyjwt.encode(payload, key, algorithm="ES384", headers={"kid": "ec-1"})
+    assert p.verify_token(token)["sub"] == "u1"
+    assert p.verify_token(_sign())["tenant_id"] == "t1"
+
+
+def test_a_key_type_this_sdk_cannot_use_does_not_break_the_others():
+    """Publishing a newer type must not stop an app that has not been updated."""
+    server = JwksServer()
+    server.keys = [
+        _ec_jwk(ec.generate_private_key(ec.SECP256R1()), "p256"),
+        {"kty": "FUTURE", "kid": "future"},
+        *server.keys,
+    ]
+    p = make_platform(server)
+    assert p.verify_token(_sign())["tenant_id"] == "t1"
+    with pytest.raises(TokenError, match="Unknown signing key"):
+        p.verify_token(_sign(kid="p256"))
+
+
+def test_a_token_cannot_choose_its_own_algorithm():
+    token = pyjwt.encode(
+        {"iss": "evoplatform", "app": "app_sp", "exp": int(time.time()) + 300},
+        "a-guessed-secret-that-is-long-enough", algorithm="HS256", headers={"kid": KID},
+    )
+    with pytest.raises(TokenError):
+        make_platform(JwksServer()).verify_token(token)

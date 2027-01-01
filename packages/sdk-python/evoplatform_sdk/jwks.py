@@ -24,12 +24,26 @@ import time
 from typing import Any, Callable
 
 import httpx
-from jwt.algorithms import RSAAlgorithm
+from cryptography.hazmat.primitives.asymmetric.ec import EllipticCurvePublicKey
+from cryptography.hazmat.primitives.asymmetric.rsa import RSAPublicKey
+from jwt import PyJWK, PyJWTError
 
 from .errors import TokenError
 
 DEFAULT_TTL_SECONDS = 10 * 60
 DEFAULT_MIN_REFRESH_SECONDS = 30.0
+
+
+def algorithm_for(key: Any) -> str | None:
+    """The one algorithm a key may be used with, or None if it is not supported.
+
+    Decided by the key itself, never by a token's header.
+    """
+    if isinstance(key, RSAPublicKey):
+        return "RS256"
+    if isinstance(key, EllipticCurvePublicKey) and key.curve.name == "secp384r1":
+        return "ES384"
+    return None
 
 
 class JwksCache:
@@ -81,5 +95,12 @@ class JwksCache:
             kid = jwk.get("kid")
             if not kid:
                 continue
-            self._keys[kid] = RSAAlgorithm.from_jwk(jwk)
+            # A key this version cannot use is skipped, so publishing a newer
+            # type never stops an app verifying with the keys it understands.
+            try:
+                key = PyJWK.from_dict(jwk).key
+            except PyJWTError:
+                continue
+            if algorithm_for(key) is not None:
+                self._keys[kid] = key
         self._fetched_at = self._clock()

@@ -130,6 +130,7 @@ describe("sendMail standalone", () => {
       host: "smtp.test",
       port: 587,
       secure: false,
+      requireTLS: true,
       auth: { user: "user", pass: "pass" },
     });
     expect(sendMailFn).toHaveBeenLastCalledWith({
@@ -144,7 +145,7 @@ describe("sendMail standalone", () => {
     smtp("465");
     const m = await load();
     await m.sendMail({ to: "a@b.c", subject: "s", text: "t" });
-    expect(m.createTransport).toHaveBeenCalledWith(expect.objectContaining({ port: 465, secure: true }));
+    expect(m.createTransport).toHaveBeenCalledWith(expect.objectContaining({ port: 465, secure: true, requireTLS: false }));
     expect(sendMailFn).toHaveBeenCalledWith(expect.objectContaining({ from: "user" }));
   });
 });

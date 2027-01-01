@@ -18,6 +18,7 @@ import { decryptSecret, encryptSecret } from '../core/crypto.util';
 import { KeysService } from '../core/keys.service';
 import { AuditService } from '../audit/audit.service';
 import { config } from '../config';
+import { PASSKEY_ALGORITHMS } from './algorithms';
 import { RpContext } from './rp';
 
 /**
@@ -102,6 +103,7 @@ export class PasskeysService {
       userName: user.email,
       userDisplayName: user.name || user.email,
       attestationType: 'none',
+      supportedAlgorithmIDs: PASSKEY_ALGORITHMS,
       authenticatorSelection: { userVerification: config.webauthn.userVerification, residentKey: 'preferred' },
       excludeCredentials: existing.map((c) => ({
         id: c.credentialId,
@@ -134,6 +136,7 @@ export class PasskeysService {
         expectedRPID: ticket.rp_id,
         expectedOrigin: ticket.origin,
         requireUserVerification: config.webauthn.userVerification === 'required',
+        supportedAlgorithmIDs: PASSKEY_ALGORITHMS,
       });
     } catch {
       // Never leak which part of verification failed

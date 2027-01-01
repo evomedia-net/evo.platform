@@ -10,6 +10,20 @@ and the release moves them under its version.
 Unreleased
 ----------
 
+Added
+~~~~~
+
+- auth: the signing key can be replaced without signing anyone out. Public keys in KEYS_DIR/additional/ are published and accepted beside the signing key, so the next key can be known to every app before it signs, and the previous one can stay until its last token expires. The signing key may now be EC P-384 as well as RSA. An existing installation keeps its key and its key id. Steps are in docs/INSTALL.md
+- sdk: the Node and Python SDKs choose the algorithm from the published key, accept RS256 and ES384, and skip a key type they do not know instead of failing. Update every app before publishing a key that is not RSA
+- passkeys: a new passkey is offered ML-DSA-44, a post-quantum type, first
+
+Changed
+~~~~~~~
+
+- passkeys: Ed25519 is no longer offered for a new passkey, and P-256 is offered last. Passkeys registered earlier keep working
+- email: a mail server that is given a username must offer TLS. The platform and the Next.js template now require it. If your server has no TLS, sends fail until it does; a relay with no username is unaffected
+- runtime: Node 24 in the image, CI and the engines floors, which ML-DSA needs
+
 v0.0.1.0.47 - 2026-12-25
 ------------------------
 

@@ -148,3 +148,22 @@ describe('SMTP resolution order (#51)', () => {
     expect(arg).toEqual({ where: { tenantId: null } });
   });
 });
+
+describe('SMTP passwords and TLS', () => {
+  const sentWith = async (row: object) => {
+    await svc(deps(null, { ...DEFAULT_ROW, ...row })).send(dto(undefined));
+    return createTransport.mock.calls[0][0] as { secure: boolean; requireTLS: boolean };
+  };
+
+  it('requires the TLS upgrade when a STARTTLS server is given a password', async () => {
+    expect(await sentWith({ port: 587, secure: false })).toMatchObject({ secure: false, requireTLS: true });
+  });
+
+  it('asks for no upgrade on a connection that is TLS from the start', async () => {
+    expect(await sentWith({ port: 465, secure: true })).toMatchObject({ secure: true, requireTLS: false });
+  });
+
+  it('leaves a relay with no password alone, such as the Mailpit dev sink', async () => {
+    expect(await sentWith({ port: 1025, secure: false, username: null })).toMatchObject({ requireTLS: false });
+  });
+});

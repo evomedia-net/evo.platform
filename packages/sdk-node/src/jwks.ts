@@ -2,15 +2,38 @@
 // Created by Kelly Michels · dev@evomedia.net
 // Licensed under the MIT License. See LICENSE.
 
-import { createPublicKey } from 'crypto';
+import { createPublicKey, KeyObject } from 'crypto';
 import { TokenError } from './errors';
 
 interface Jwk {
   kid: string;
   kty: string;
-  n: string;
-  e: string;
   [key: string]: unknown;
+}
+
+/** A published key and the one algorithm it may be used with. */
+export interface SigningKey {
+  pem: string;
+  alg: 'RS256' | 'ES384';
+}
+
+/** Decided by the key itself, never by a token's header. */
+function algorithmFor(key: KeyObject): SigningKey['alg'] | null {
+  if (key.asymmetricKeyType === 'rsa') return 'RS256';
+  if (key.asymmetricKeyType === 'ec' && key.asymmetricKeyDetails?.namedCurve === 'secp384r1') {
+    return 'ES384';
+  }
+  return null;
+}
+
+function toSigningKey(jwk: Jwk): SigningKey | null {
+  try {
+    const key = createPublicKey({ key: jwk, format: 'jwk' });
+    const alg = algorithmFor(key);
+    return alg && { pem: key.export({ type: 'spki', format: 'pem' }).toString(), alg };
+  } catch {
+    return null; // a key type this runtime does not know
+  }
 }
 
 /**
@@ -29,7 +52,7 @@ interface Jwk {
  * finds the new key and starts no quiet interval.
  */
 export class JwksCache {
-  private pems = new Map<string, string>();
+  private keys = new Map<string, SigningKey>();
   private fetchedAt = 0;
   /** When a refresh last came back without the kid that prompted it. */
   private lastMissAt = 0;
@@ -42,33 +65,37 @@ export class JwksCache {
   ) {}
 
   async getPem(kid: string): Promise<string> {
+    return (await this.getKey(kid)).pem;
+  }
+
+  async getKey(kid: string): Promise<SigningKey> {
     const now = Date.now();
     const stale = now - this.fetchedAt > this.ttlMs;
-    const unknown = !this.pems.has(kid);
+    const unknown = !this.keys.has(kid);
     let refreshed = false;
     if (stale || (unknown && now - this.lastMissAt > this.minRefreshMs)) {
       await this.refresh();
       refreshed = true;
     }
-    const pem = this.pems.get(kid);
-    if (!pem) {
+    const key = this.keys.get(kid);
+    if (!key) {
       if (refreshed) this.lastMissAt = Date.now();
       throw new TokenError(`Unknown signing key: ${kid}`);
     }
-    return pem;
+    return key;
   }
 
   async refresh(): Promise<void> {
     const res = await this.fetchFn(this.jwksUrl);
     if (!res.ok) throw new TokenError(`JWKS fetch failed with status ${res.status}`);
     const body = (await res.json()) as { keys: Jwk[] };
-    this.pems.clear();
+    this.keys.clear();
     for (const jwk of body.keys ?? []) {
       if (!jwk.kid) continue;
-      const pem = createPublicKey({ key: jwk, format: 'jwk' })
-        .export({ type: 'spki', format: 'pem' })
-        .toString();
-      this.pems.set(jwk.kid, pem);
+      // A key this version cannot use is skipped, so publishing a newer type
+      // never stops an app verifying with the keys it does understand.
+      const key = toSigningKey(jwk);
+      if (key) this.keys.set(jwk.kid, key);
     }
     this.fetchedAt = Date.now();
   }

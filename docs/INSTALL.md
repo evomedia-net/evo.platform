@@ -31,7 +31,7 @@ Works on Windows, macOS, and Linux.
 
 | Tool | Version | Notes |
 |---|---|---|
-| Node.js | ≥ 20 (22 LTS recommended) | everything is Node/TypeScript |
+| Node.js | ≥ 24 | everything is Node/TypeScript |
 | npm | ships with Node | |
 | Docker + Compose | any recent | Postgres + dev SMTP run in containers |
 | git | any recent | |
@@ -133,7 +133,8 @@ courtesy, and `validatePassword()` runs on every set and change path regardless
 of what the browser allowed through.
 
 On first boot the service generates an RSA signing keypair into `./keys/`
-(gitignored). Delete the folder to rotate keys in dev.
+(gitignored). Delete the folder to rotate keys in dev. In production, replace a
+key as described under [Replacing the signing key](#replacing-the-signing-key).
 
 **Verify:**
 
@@ -296,7 +297,7 @@ wiring a full login flow is exactly what `templates/next` implements — copy
 | `PORT` | `8200` | HTTP port |
 | `DATABASE_URL` | compose Postgres | platform DB |
 | `SECRET_KEY` | — (**required in production**) | AES key for stored SMTP passwords + reset-token HMAC. Service refuses to start on the dev default or under 32 chars |
-| `KEYS_DIR` | `./keys` | RSA signing keypair location |
+| `KEYS_DIR` | `./keys` | signing keypair location, with any other published public keys in `additional/` |
 | `JWT_ISSUER` | `evoplatform` | token issuer claim |
 | `ACCESS_TOKEN_TTL_SEC` | `900` | access token lifetime |
 | `REFRESH_TOKEN_TTL_DAYS` | `30` | refresh token lifetime (rotating) |
@@ -310,6 +311,11 @@ wiring a full login flow is exactly what `templates/next` implements — copy
 
 SMTP resolution order per send: tenant config (`PUT /admin/smtp` with
 `tenantId`) → platform default (`PUT /admin/smtp` without) → env fallback.
+
+A mail server that is given a username must offer TLS, either from the start
+(`secure`, port 465) or by STARTTLS. If it offers neither, the send fails
+rather than handing over the password unencrypted. A relay with no username,
+such as Mailpit, needs no TLS.
 
 ### Generated app (`.env`)
 
@@ -327,6 +333,8 @@ SMTP resolution order per send: tenant config (`PUT /admin/smtp` with
   `npx prisma migrate deploy` on release; mount a persistent volume at
   `KEYS_DIR` (losing the keypair invalidates every outstanding token) and
   back up the Postgres volume.
+- **Signing key**: it can be replaced without signing anyone out. See
+  [Replacing the signing key](#replacing-the-signing-key).
 - **Stopping**: the platform ends on `SIGTERM` or `SIGINT` by itself: it stops
   taking requests, disconnects from the database and exits with code 0, so a
   `docker stop` or a deploy does not wait out its timeout and kill it. The two
@@ -342,6 +350,11 @@ SMTP resolution order per send: tenant config (`PUT /admin/smtp` with
   `STRIPE_WEBHOOK_SECRET`. Register what each app sells on the console's Apps
   page — any number of tiers and billing periods per app; the amount and
   cadence are read from Stripe, never typed.
+- **Passkey types**: a new passkey is offered ML-DSA-44 (post-quantum) first,
+  then P-384, RSA and P-256. Ed25519 is not offered. P-256 stays because the
+  passkeys built into Apple and Google devices use it. Passkeys registered
+  earlier keep working, whatever their type. Node marks its ML-DSA support
+  experimental; on a Node without it, the platform starts the list at P-384.
 - **Passkeys**: set `WEBAUTHN_BASE_DOMAINS=yourdomain.com` so one passkey works
   on the apex and every tenant subdomain. HTTPS is required outside loopback.
   Note that `rpId` is the base domain, so passkeys do **not** carry across two
@@ -366,6 +379,33 @@ SMTP resolution order per send: tenant config (`PUT /admin/smtp` with
   in-process counters. Run a single platform container, or put a shared rate
   limiter in front of it, before scaling horizontally.
 
+### Replacing the signing key
+
+One key signs (`private.pem` and `public.pem`). Every public key in
+`KEYS_DIR/additional/` is published at `/.well-known/jwks.json` and accepted as
+well, so nobody is signed out while the key changes:
+
+1. Make the new keypair somewhere else, and copy only its **public** key to
+   `additional/next.pem`. Restart the platform.
+2. Wait at least 10 minutes, so every app has fetched the new key.
+3. Copy the current `public.pem` to `additional/previous.pem`, put the new pair
+   in place as `private.pem` and `public.pem`, and restart.
+4. When the last token signed by the old key has expired, delete
+   `additional/previous.pem` and `additional/next.pem`, and restart. Access tokens last 15 minutes,
+   email verification links 24 hours, and signup links as long as you gave them.
+
+```bash
+openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:3072 -out private.pem
+openssl pkey -in private.pem -pubout -out public.pem
+```
+
+A key can be RSA (2048 bits or more) or EC P-384 (`-algorithm EC -pkeyopt
+ec_paramgen_curve:P-384`), and the platform signs with RS256 or ES384 to match.
+It refuses to start on any other type. **Publish a P-384 key only after every
+app has an SDK that understands it:** version 0.6.0 of the Python SDK stops
+verifying any token when it meets a key that is not RSA, and the Node SDK
+0.6.0 verifies RSA-signed tokens only.
+
 ## 10. Troubleshooting
 
 | Symptom | Cause / fix |
@@ -377,4 +417,5 @@ SMTP resolution order per send: tenant config (`PUT /admin/smtp` with
 | `POST /billing/*` returns 503 | Billing is unconfigured — set `STRIPE_SECRET_KEY` (+ webhook secret for `/billing/webhook`) |
 | `POST /email/send` returns 503 | No SMTP anywhere in the chain — start Mailpit (`docker compose up -d mail`) or configure `/admin/smtp` |
 | Passkey ceremony rejected with 403 "Unrecognized origin" | The page's origin isn't loopback and doesn't match `WEBAUTHN_BASE_DOMAINS` |
+| `POST /email/send` fails with a STARTTLS error | The mail server was given a username but offers no TLS. Turn TLS on at the server, or use port 465 with `secure` |
 | App can't verify tokens after platform key rotation | Apps refetch JWKS on unknown key ids automatically; if you deleted `keys/` AND restarted mid-session, users just log in again |
