@@ -387,7 +387,8 @@ Stops the service. Your data survives.
 
 Add `STRIPE_SECRET_KEY` and `STRIPE_WEBHOOK_SECRET` to `.env`, point a Stripe
 webhook at `https://platform.yourcompany.com/billing/webhook` with the events
-`customer.subscription.*`, `invoice.paid`, and `invoice.payment_failed`, then
+`customer.subscription.*`, `invoice.paid`, `invoice.payment_failed`,
+`checkout.session.completed` and `checkout.session.async_payment_succeeded`, then
 re-run the `up -d` command to reload. Until those keys are set, the billing
 endpoints deliberately return 503 rather than failing in some subtler way.
 

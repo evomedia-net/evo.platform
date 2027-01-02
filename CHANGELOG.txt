@@ -10,6 +10,35 @@ and the release moves them under its version.
 Unreleased
 ----------
 
+Upgrade notes
+~~~~~~~~~~~~~
+
+- Add checkout.session.completed and checkout.session.async_payment_succeeded to the Stripe webhook if it does not have them. One-time purchases depend on them
+- The Stripe key needs read access to subscriptions. A standard secret key has it; check a restricted one
+
+Added
+~~~~~
+
+- console: the trial or grace deadline of a workspace can be changed beside its status, under an app's Tenant access
+
+Changed
+~~~~~~~
+
+- billing: a subscription that ends leaves the workspace lapsed instead of suspended, so its admins can sign in to subscribe again. Suspended now always means an operator did it
+- billing: checkout answers 409 when the workspace already has a live subscription to the app or has bought it outright. Send that customer to the billing portal
+- billing: a workspace gets one free trial per app
+
+Fixed
+~~~~~
+
+- billing: webhook events are applied from the subscription's current state in Stripe, so late, repeated and out-of-order events settle correctly, and a replaced subscription no longer affects the one that replaced it
+- billing: a one-time purchase lasts when an older subscription ends, and bank debits and fully discounted purchases are granted
+- billing: an unfinished checkout no longer changes a workspace's access, and a workspace put back to active gets a full grace window the next time a payment fails
+- billing: entitlement takes the workspace's own status into account, as sign-in does
+- billing: the same tier can be registered in test and live mode at once, and a price that is no longer offered cannot be bought
+- billing: simultaneous first checkouts share one Stripe customer
+- revenue: invoices count in the year they were paid, and tax is read from the field Stripe uses now
+
 v0.0.1.0.50 - 2027-01-01
 ------------------------
 

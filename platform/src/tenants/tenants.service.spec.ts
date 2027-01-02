@@ -148,6 +148,23 @@ describe('TenantsService app access', () => {
     expect(out.status).toBe('ACTIVE'); // echoes what the mock upsert returned
   });
 
+  it('setAppAccess keeps the deadline in step with the status', async () => {
+    const write = async (dto: object, current: object | null = null) => {
+      const prisma = makePrisma();
+      Object.assign(prisma.appTenant, { findUnique: jest.fn().mockResolvedValue(current) });
+      await makeSvc(prisma).setAppAccess('t1', 'a1', dto);
+      return prisma.appTenant.upsert.mock.calls[0][0].update.graceUntil;
+    };
+    // Back in good standing: nothing stale for the next failed payment to reuse.
+    expect(await write({ status: 'ACTIVE' })).toBeNull();
+    expect(await write({ status: 'TRIAL' })).toBeNull();
+    expect(await write({ status: 'SUSPENDED' })).toBeUndefined();
+    // Past due always has an end.
+    expect(await write({ status: 'PAST_DUE' })).toBeInstanceOf(Date);
+    expect(await write({ status: 'PAST_DUE' }, { graceUntil: new Date(5) })).toBeUndefined();
+    expect(await write({ graceUntil: '2027-02-01T00:00:00Z' })).toEqual(new Date('2027-02-01T00:00:00Z'));
+  });
+
   it('setAppAccess 404s on an unknown app', async () => {
     const prisma = makePrisma();
     prisma.app.findUnique.mockResolvedValue(null);

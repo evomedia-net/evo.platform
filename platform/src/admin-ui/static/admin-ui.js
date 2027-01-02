@@ -908,6 +908,14 @@ function secretModal(clientId, secret) {
     <p>Client secret<br/><code>${esc(secret)}</code></p>`);
 }
 
+/** A moment as the local day a date input shows; empty when there is none. */
+function dayOf(iso) {
+  if (!iso) return "";
+  const d = new Date(iso);
+  const two = (n) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${two(d.getMonth() + 1)}-${two(d.getDate())}`;
+}
+
 const ACCESS_STATUSES = ["TRIAL", "ACTIVE", "PAST_DUE", "SUSPENDED"];
 
 /**
@@ -963,10 +971,15 @@ async function viewApps() {
 
   const accessRows = (a) => accessByApp[a.id].map((t) => {
     const acc = t.access;
-    const detail = acc?.status === "TRIAL" && acc.trialEndsAt
-      ? `<span class="muted">ends ${esc(fmt(acc.trialEndsAt))}</span>`
-      : acc?.status === "PAST_DUE" && acc.graceUntil
-        ? `<span class="muted">grace until ${esc(fmt(acc.graceUntil))}</span>`
+    // The one deadline that governs this row, editable: this is how somebody
+    // is given longer to pay or to try.
+    const field = { TRIAL: "trialEndsAt", PAST_DUE: "graceUntil" }[acc?.status];
+    const label = field === "trialEndsAt" ? "ends" : "grace until";
+    const detail = field
+      ? `<label class="muted" style="display:inline-block" data-tip="Access to this app continues through the end of this day. After it, only the workspace's admins can sign in, to pay.">${label}
+          <input type="date" style="width:auto" required value="${esc(dayOf(acc[field]))}" data-deadline="${field}" data-deadline-app="${a.id}" data-deadline-tenant="${t.id}" /></label>`
+      : acc?.purchasedAt
+        ? `<span class="muted">bought ${esc(fmt(acc.purchasedAt))}</span>`
         : "";
     return `<tr><td><code>${esc(t.slug)}</code></td><td>${esc(t.name)}</td>
       <td>${acc
@@ -1027,7 +1040,7 @@ async function viewApps() {
               <td><code>${esc(p.stripeProductId || "—")}</code></td>
               <td><code>${esc(p.stripePriceId)}</code></td>
               <td>${esc(p.productName || "—")}</td>
-              <td><code>${esc(p.tier)}</code>${p.trialDays > 0 ? ` <span class="badge" data-tip="New subscriptions on this tier start with a free trial.">${p.trialDays}d trial</span>` : ""}${p.sellable ? "" : ' <span class="badge warn" data-tip="Not offered to new customers. Existing subscriptions on this tier keep working.">archived</span>'}${p.stripeProductId ? "" : ' <span class="badge warn" data-tip="This row was saved before Stripe was configured, so its amount and cadence are placeholders, not what a customer would be charged. Refresh it.">unverified</span>'}</td>
+              <td><code>${esc(p.tier)}</code>${p.trialDays > 0 ? ` <span class="badge" data-tip="New subscriptions on this tier start with a free trial.">${p.trialDays}d trial</span>` : ""}${p.livemode ? "" : ' <span class="badge" data-tip="A test-mode price. It is offered only while this deployment runs on test keys.">test</span>'}${p.sellable ? "" : ' <span class="badge warn" data-tip="Not offered to new customers. Existing subscriptions on this tier keep working.">archived</span>'}${p.stripeProductId ? "" : ' <span class="badge warn" data-tip="This row was saved before Stripe was configured, so its amount and cadence are placeholders, not what a customer would be charged. Refresh it.">unverified</span>'}</td>
               <td>${esc(money(p.unitAmount, p.currency))}</td>
               <td>${esc(cadence(p.interval, p.intervalCount))}</td>
               <td class="col-actions"><button class="btn sm" data-price-act="refresh" data-app-id="${a.id}" data-price-id="${p.id}" data-price-tier="${esc(p.tier)}" data-tip="Re-read this price from Stripe and correct the amount, cadence and mode stored here. Also how you find out a price has been archived in Stripe.">Refresh</button> <button class="btn sm danger" data-price-act="remove" data-app-id="${a.id}" data-price-id="${p.id}" data-price-tier="${esc(p.tier)}" data-tip="Stop selling this tier. Existing subscriptions are untouched — they live in Stripe, and cancelling them is a deliberate act there.">Remove</button></td>
@@ -1200,6 +1213,21 @@ async function viewApps() {
         status: sel.value,
       });
       toast("Access updated");
+      route(); // the deadline beside it depends on the status
+    } catch (err) {
+      toast(err.message, true);
+      route();
+    }
+  });
+
+  $("#content").addEventListener("change", async (e) => {
+    const day = e.target.closest("input[data-deadline]");
+    if (!day || !day.value) return;
+    try {
+      await api("PUT", `/admin/tenants/${day.dataset.deadlineTenant}/apps/${day.dataset.deadlineApp}`, {
+        [day.dataset.deadline]: new Date(`${day.value}T23:59:59`).toISOString(),
+      });
+      toast("Deadline updated");
     } catch (err) {
       toast(err.message, true);
       route();

@@ -216,8 +216,9 @@ export class AppsService {
     }
     const clash = await this.prisma.appPrice.findUnique({
       where: {
-        appId_tier_interval_intervalCount: {
+        appId_livemode_tier_interval_intervalCount: {
           appId,
+          livemode: facts.livemode,
           tier: dto.tier,
           interval: facts.interval,
           intervalCount: facts.intervalCount,
@@ -266,15 +267,20 @@ export class AppsService {
       .filter((k) => price[k] !== facts[k])
       .map((k) => `${k}: ${String(price[k])} → ${String(facts[k])}`);
 
-    // The (tier, interval, intervalCount) key can collide once the real
+    // The (mode, tier, interval, intervalCount) key can collide once the real
     // cadence is known: an unverified row defaults to monthly, and the app may
     // already sell this tier monthly for real. Report it rather than letting
     // Prisma's P2002 surface as a 500.
-    if (facts.interval !== price.interval || facts.intervalCount !== price.intervalCount) {
+    if (
+      facts.interval !== price.interval ||
+      facts.intervalCount !== price.intervalCount ||
+      facts.livemode !== price.livemode
+    ) {
       const clash = await this.prisma.appPrice.findUnique({
         where: {
-          appId_tier_interval_intervalCount: {
+          appId_livemode_tier_interval_intervalCount: {
             appId,
+            livemode: facts.livemode,
             tier: price.tier,
             interval: facts.interval,
             intervalCount: facts.intervalCount,
