@@ -169,9 +169,14 @@ export class EvoPlatform {
     return this.post('/auth/forgot', { ...params, ...(this.opts.clientId ? { clientId: this.opts.clientId } : {}) });
   }
 
-  /** Resets the password and revokes every session of that user. */
-  resetPassword(token: string, password: string): Promise<{ ok: boolean }> {
-    return this.post('/auth/reset', { token, password });
+  /** Resets the password, ends every session of that user, and removes their
+   *  passkeys unless `keepPasskeys` is true. */
+  resetPassword(
+    token: string,
+    password: string,
+    opts: { keepPasskeys?: boolean } = {},
+  ): Promise<{ ok: boolean }> {
+    return this.post('/auth/reset', { token, password, ...opts });
   }
 
   // ---- passkeys (WebAuthn) ----
@@ -402,6 +407,19 @@ export class EvoPlatform {
     };
   }
 
+  /** See EvoPlatformOptions.visitorIp. Never a reason for a call to fail. */
+  private async visitorHeaders(path: string): Promise<Record<string, string>> {
+    const { visitorIp, clientId, clientSecret } = this.opts;
+    if (!visitorIp || !clientId || !clientSecret || !path.startsWith('/auth/')) return {};
+    let ip: string | undefined;
+    try {
+      ip = await visitorIp();
+    } catch {
+      return {};
+    }
+    return ip ? { ...this.clientHeaders(), 'x-visitor-ip': ip } : {};
+  }
+
   private post<T>(path: string, body: unknown, headers: Record<string, string> = {}): Promise<T> {
     return this.request('POST', path, body, headers);
   }
@@ -414,7 +432,11 @@ export class EvoPlatform {
   ): Promise<T> {
     const res = await this.fetchFn(`${this.baseUrl}${path}`, {
       method,
-      headers: { 'Content-Type': 'application/json', ...headers },
+      headers: {
+        'Content-Type': 'application/json',
+        ...(await this.visitorHeaders(path)),
+        ...headers,
+      },
       ...(body === undefined ? {} : { body: JSON.stringify(body) }),
     });
     const text = await res.text();

@@ -34,13 +34,17 @@ function makeDeps() {
   const tx = {
     user: { create: jest.fn().mockResolvedValue({ id: 'u9', email: 'raj@acme.example' }) },
     userRole: { createMany: jest.fn().mockResolvedValue({}) },
-    invite: { update: jest.fn().mockResolvedValue({}) },
+    invite: { updateMany: jest.fn().mockResolvedValue({ count: 1 }) },
   };
   return {
     tx,
     prisma: {
       user: {
-        findFirst: jest.fn().mockResolvedValue(null),
+        // The sender lookup names isTenantAdmin; the other asks who already has
+        // the invited address.
+        findFirst: jest.fn(async ({ where }: { where: Record<string, unknown> }) =>
+          'isTenantAdmin' in where ? { id: 'admin1' } : null,
+        ) as jest.Mock,
         findUnique: jest.fn().mockResolvedValue({ id: 'admin1', name: 'Priya Patel', email: 'priya@acme.example' }),
       },
       role: { findMany: jest.fn().mockResolvedValue([{ id: 'r1', appId: 'a1' }]) },
@@ -122,7 +126,7 @@ describe('InvitesService.accept', () => {
     expect(d.tx.userRole.createMany).toHaveBeenCalledWith({
       data: [{ userId: 'u9', roleId: 'r1' }],
     });
-    expect(d.tx.invite.update).toHaveBeenCalledWith(
+    expect(d.tx.invite.updateMany).toHaveBeenCalledWith(
       expect.objectContaining({ data: { acceptedAt: expect.any(Date) } }),
     );
   });
@@ -152,6 +156,20 @@ describe('InvitesService.accept', () => {
     await expect(makeSvc(d3).accept(dto)).rejects.toBeInstanceOf(BadRequestException);
   });
 
+  it('refuses an invite whose sender is no longer an admin of the workspace', async () => {
+    const d = makeDeps();
+    d.prisma.user.findFirst.mockResolvedValue(null);
+    await expect(makeSvc(d).accept(dto)).rejects.toBeInstanceOf(BadRequestException);
+    expect(d.tx.user.create).not.toHaveBeenCalled();
+  });
+
+  it('409s the second of two accepts at the same moment', async () => {
+    const d = makeDeps();
+    d.tx.invite.updateMany.mockResolvedValue({ count: 0 });
+    await expect(makeSvc(d).accept(dto)).rejects.toBeInstanceOf(ConflictException);
+    expect(d.tx.user.create).not.toHaveBeenCalled();
+  });
+
   it('rejects invites into a suspended tenant', async () => {
     const d = makeDeps();
     d.prisma.invite.findUnique.mockResolvedValue({
@@ -175,6 +193,7 @@ describe('InvitesService resend/revoke', () => {
     const data = d.prisma.invite.update.mock.calls[0][0].data;
     expect(data.tokenHash).toMatch(/^[0-9a-f]{64}$/);
     expect(data.tokenHash).not.toBe(invite.tokenHash); // fresh token, old link dead
+    expect(data.invitedById).toBe('admin1');
     expect(d.email.send).toHaveBeenCalledTimes(1);
   });
 

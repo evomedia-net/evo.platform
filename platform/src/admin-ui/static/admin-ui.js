@@ -876,6 +876,7 @@ function setPasswordModal(userId, email) {
     <form id="set-pw-form">
       ${pwField("password", "New password")}
       ${pwField("confirm", "Confirm password")}
+      <label class="check full"><input type="checkbox" name="removePasskeys" checked /> Also remove this user's passkeys</label>
       <p id="pw-err" class="error" hidden></p>
       <button class="btn primary" style="margin-top:12px">Save password</button>
     </form>`);
@@ -889,7 +890,7 @@ function setPasswordModal(userId, email) {
     const err = $("#pw-err");
     if (pwFormError(err, password, confirm)) return;
     try {
-      await api("PATCH", `/admin/users/${userId}`, { password });
+      await api("PATCH", `/admin/users/${userId}`, { password, keepPasskeys: !f.get("removePasskeys") });
       $("#modal").hidden = true;
       toast("Password updated");
     } catch (e2) {

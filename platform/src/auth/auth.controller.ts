@@ -121,7 +121,7 @@ export class AuthController {
   @Post('reset')
   @HttpCode(200)
   reset(@Body() dto: ResetDto) {
-    return this.flows.resetPassword(dto.token, dto.password);
+    return this.flows.resetPassword(dto.token, dto.password, dto.keepPasskeys === true);
   }
 
   /** The page the emailed reset link lands on: a minimal new-password form. */

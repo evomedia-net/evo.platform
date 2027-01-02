@@ -145,7 +145,12 @@ export class InvitesService {
     const raw = randomBytes(32).toString('base64url');
     const updated = await this.prisma.invite.update({
       where: { id },
-      data: { tokenHash: sha256(raw), expiresAt: new Date(Date.now() + INVITE_TTL_MS) },
+      data: {
+        tokenHash: sha256(raw),
+        expiresAt: new Date(Date.now() + INVITE_TTL_MS),
+        // Whoever re-sends it vouches for it from now on.
+        invitedById: actorId,
+      },
       select: PUBLIC_FIELDS,
     });
     await this.sendInviteEmail(tenantId, invite.email, raw, actorId);
@@ -179,15 +184,38 @@ export class InvitesService {
     const invalid = new BadRequestException('Invite link is invalid or has expired');
     if (!invite || invite.acceptedAt || invite.expiresAt < new Date()) throw invalid;
     if (invite.tenant.deletedAt || invite.tenant.status === 'SUSPENDED') throw invalid;
+    // The sender's authority is checked again. Deactivating them cancels their
+    // invites; this covers invites from before it did, and an accept already
+    // under way.
+    if (invite.invitedById) {
+      const sender = await this.prisma.user.findFirst({
+        where: {
+          id: invite.invitedById,
+          tenantId: invite.tenantId,
+          isTenantAdmin: true,
+          deletedAt: null,
+        },
+        select: { id: true },
+      });
+      if (!sender) throw invalid;
+    }
 
     const existing = await this.prisma.user.findFirst({
       where: { tenantId: invite.tenantId, email: invite.email },
     });
-    if (existing) throw new ConflictException('This email already has an account in the workspace');
+    const taken = new ConflictException('This email already has an account in the workspace');
+    if (existing) throw taken;
 
     const roleIds = await this.stillEnabledRoles(invite.tenantId, invite.roleIds);
     const passwordHash = await bcrypt.hash(dto.password, 10);
     const user = await this.prisma.$transaction(async (tx) => {
+      // Claimed first, and only if still unclaimed: a double click sends two
+      // accepts, and the second waits here and then finds it taken.
+      const { count } = await tx.invite.updateMany({
+        where: { id: invite.id, acceptedAt: null },
+        data: { acceptedAt: new Date() },
+      });
+      if (count === 0) throw taken;
       const u = await tx.user.create({
         data: {
           tenantId: invite.tenantId,
@@ -205,7 +233,6 @@ export class InvitesService {
       if (roleIds.length > 0) {
         await tx.userRole.createMany({ data: roleIds.map((roleId) => ({ userId: u.id, roleId })) });
       }
-      await tx.invite.update({ where: { id: invite.id }, data: { acceptedAt: new Date() } });
       return u;
     });
     await this.audit.record('tenant.invite_accepted', {

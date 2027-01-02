@@ -105,7 +105,10 @@ Every route is rate limited per IP (RATE_LIMIT_PER_MIN, default 100/min), with a
 tighter budget on the public auth surface — login, signup, verification, reset,
 passkey login, invite accept (RATE_LIMIT_AUTH_PER_MIN, default 30/min). The Stripe
 webhook and JWKS are exempt. Behind nginx set TRUST_PROXY=1 so the limiter sees
-real client IPs. This is the precondition for SIGNUP_MODE=open.
+real client IPs. An app that calls these routes from its own server should name its
+visitor with the SDK's visitorIp option (visitor_ip in Python), or all of its
+visitors share one budget; the platform believes it only beside the app's client
+credentials, and then also limits attempts per account. This is the precondition for SIGNUP_MODE=open.
 
 First boot in production: set BOOTSTRAP_ADMIN_EMAIL + BOOTSTRAP_ADMIN_PASSWORD
 and a platform admin is created only if none exists (policy-checked, verified).

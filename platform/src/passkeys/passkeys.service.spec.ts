@@ -3,6 +3,8 @@
 // Licensed under the MIT License. See LICENSE.
 
 import { UnauthorizedException } from '@nestjs/common';
+import { Prisma } from '@prisma/client';
+import { randomUUID } from 'crypto';
 import { mkdtempSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
@@ -47,6 +49,7 @@ function makePrisma() {
       update: jest.fn(),
       deleteMany: jest.fn(),
     },
+    passkeyChallengeUse: { create: jest.fn().mockResolvedValue({}) },
   };
 }
 
@@ -109,14 +112,14 @@ describe('PasskeysService', () => {
 
   it('challenge tokens never pass the access-token guard', async () => {
     const { challengeToken } = await svc.registrationOptions('u1', rp);
-    const guard = new JwtAuthGuard(keys);
+    const guard = new JwtAuthGuard(keys, prisma as never);
     const ctx = {
       switchToHttp: () => ({
         getRequest: () => ({ headers: { authorization: `Bearer ${challengeToken}` } }),
       }),
     };
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    expect(() => guard.canActivate(ctx as any)).toThrow(UnauthorizedException);
+    await expect(guard.canActivate(ctx as any)).rejects.toBeInstanceOf(UnauthorizedException);
   });
 
   it('stores a verified registration mapped to the platform schema', async () => {
@@ -219,6 +222,22 @@ describe('PasskeysService', () => {
     ).rejects.toBeInstanceOf(UnauthorizedException);
   });
 
+  // The token is a JWT anyone can decode, so it must read the same either way.
+  it('gives an unknown address a token that reads like a real one', async () => {
+    prisma.user.findFirst.mockResolvedValue(null);
+    const decoy = await svc.loginOptions(undefined, 'nobody@acme.example', rp);
+    prisma.user.findFirst.mockResolvedValue({ ...user, id: randomUUID() });
+    prisma.passkeyCredential.findMany.mockResolvedValue([{ credentialId: 'c', transports: 'internal' }]);
+    const real = await svc.loginOptions(undefined, 'owner@acme.example', rp);
+
+    const [a, b] = [decoy, real].map((o) => keys.verify<Record<string, string>>(o.challengeToken));
+    expect(Object.keys(a)).toEqual(Object.keys(b));
+    expect(a.uid).toHaveLength(b.uid.length);
+    expect(() => decryptSecret(a.uid)).not.toThrow();
+    const calls = (generateAuthenticationOptions as jest.Mock).mock.calls.slice(-2);
+    for (const [{ allowCredentials }] of calls) expect(allowCredentials[0].transports).toBeTruthy();
+  });
+
   it('rejects a login assertion for a credential not owned by the challenged user', async () => {
     prisma.passkeyCredential.findMany.mockResolvedValue([
       { credentialId: 'cred-abc', transports: null },
@@ -260,6 +279,16 @@ describe('PasskeysService', () => {
         data: expect.objectContaining({ signCount: 6 }),
       }),
     );
+
+    // The same answer again: the insert is refused, and so is the sign-in.
+    prisma.passkeyChallengeUse.create.mockRejectedValue(
+      new Prisma.PrismaClientKnownRequestError('dup', { code: 'P2002', clientVersion: 'x' }),
+    );
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    await expect(svc.verifyLogin({ id: 'cred-abc' } as any, challengeToken)).rejects.toBeInstanceOf(
+      UnauthorizedException,
+    );
+    expect(prisma.passkeyCredential.update).toHaveBeenCalledTimes(1);
   });
 });
 

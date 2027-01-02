@@ -196,3 +196,32 @@ def test_entitlement_is_a_get_with_the_tenant_in_the_query():
     assert cap.last.url.params["tenantId"] == "t 1/x"
     assert cap.last.headers["x-client-id"] == "app_sp"
     assert not cap.last.content  # a GET carries no body
+
+
+def test_visitor_ip_goes_on_auth_calls_only_and_only_beside_both_credentials():
+    def sent(call, **kw) -> httpx.Headers:
+        cap = Capture()
+        call(platform(cap, **kw))
+        return cap.last.headers
+
+    def forgot(p: EvoPlatform):
+        return p.forgot_password(email="a@b.co")
+
+    def fails() -> str:
+        raise RuntimeError("no request")
+
+    def ip() -> str:
+        return "203.0.113.7"
+
+    named = sent(forgot, client_secret="s3cret", visitor_ip=ip)
+    assert named["x-visitor-ip"] == "203.0.113.7"
+    assert named["x-client-secret"] == "s3cret"
+
+    for headers in (
+        sent(forgot, visitor_ip=ip),
+        sent(forgot, client_secret="s3cret"),
+        sent(forgot, client_secret="s3cret", visitor_ip=lambda: None),
+        sent(forgot, client_secret="s3cret", visitor_ip=fails),
+        sent(lambda p: p.list_prices(), client_secret="s3cret", visitor_ip=ip),
+    ):
+        assert "x-visitor-ip" not in headers

@@ -510,6 +510,30 @@ describe('EvoPlatform wrapper methods', () => {
     expect(calls[8].body).toEqual({ token: 'it', password: 'pw' });
   });
 
+  it('names the visitor on auth calls only, and only beside both credentials', async () => {
+    const sent = async (opts: object, call: (p: EvoPlatform) => Promise<unknown>) => {
+      const fetchFn = jest.fn(async () => fakeResponse(200, { ok: true })) as unknown as FetchMock;
+      await call(new EvoPlatform({ platformUrl: 'http://platform.test', fetchFn, ...opts }));
+      return new Headers((fetchFn.mock.calls[0][1] as RequestInit).headers);
+    };
+    const creds = { clientId: 'app_x', clientSecret: 's3cret' };
+    const visitorIp = () => '203.0.113.7';
+    const forgot = (p: EvoPlatform) => p.forgotPassword({ email: 'a@b.co' });
+
+    const named = await sent({ ...creds, visitorIp }, forgot);
+    expect(named.get('x-visitor-ip')).toBe('203.0.113.7');
+    expect(named.get('x-client-secret')).toBe('s3cret');
+
+    const silent = [
+      await sent({ clientId: 'app_x', visitorIp }, forgot),
+      await sent({ ...creds }, forgot),
+      await sent({ ...creds, visitorIp: () => undefined }, forgot),
+      await sent({ ...creds, visitorIp: () => Promise.reject(new Error('no request')) }, forgot),
+      await sent({ ...creds, visitorIp }, (p) => p.listPrices()),
+    ];
+    for (const headers of silent) expect(headers.get('x-visitor-ip')).toBeNull();
+  });
+
   it('recovery calls omit clientId when the client has none', async () => {
     const { platform, calls } = make();
     await platform.forgotWorkspace({ email: 'a@b.c' });

@@ -3,8 +3,10 @@
 // Licensed under the MIT License. See LICENSE.
 
 import { ConflictException, Injectable, NotFoundException } from '@nestjs/common';
+import { Prisma } from '@prisma/client';
 import { PrismaService } from '../core/prisma.service';
 import { AuditService } from '../audit/audit.service';
+import { assertPlatformAdminRemains, USABLE_PLATFORM_ADMIN } from '../core/platform-admins';
 import { CreateTenantDto, SetAppAccessDto, UpdateTenantDto } from './dto';
 
 @Injectable()
@@ -39,7 +41,7 @@ export class TenantsService {
     // (console, signup-through, or subscription); self-service signup enables
     // only the app arrived through.
     const apps = await this.prisma.app.findMany({
-      where: { autoEnroll: true },
+      where: { autoEnroll: true, deletedAt: null },
       select: { id: true },
     });
     if (apps.length > 0) {
@@ -106,13 +108,28 @@ export class TenantsService {
     return this.prisma.tenant.update({ where: { id }, data: dto });
   }
 
+  /**
+   * Close a workspace, unless the only platform admin who can sign in lives in
+   * it: closing it would close the console with it.
+   */
+  private close(id: string, data: Prisma.TenantUpdateInput) {
+    return this.prisma.$transaction(async (tx) => {
+      const admins = await tx.user.count({ where: { AND: [USABLE_PLATFORM_ADMIN, { tenantId: id }] } });
+      if (admins > 0) {
+        await assertPlatformAdminRemains(
+          tx,
+          { tenantId: id },
+          'The last platform admin belongs to this workspace — promote an account outside it first',
+        );
+      }
+      return tx.tenant.update({ where: { id }, data });
+    });
+  }
+
   /** Soft delete — restorable, records intact. */
   async remove(id: string) {
     await this.get(id);
-    const tenant = await this.prisma.tenant.update({
-      where: { id },
-      data: { deletedAt: new Date() },
-    });
+    const tenant = await this.close(id, { deletedAt: new Date() });
     await this.audit.record('tenant.deleted', { tenantId: id });
     return tenant;
   }
@@ -126,10 +143,7 @@ export class TenantsService {
 
   async suspend(id: string) {
     await this.get(id);
-    const tenant = await this.prisma.tenant.update({
-      where: { id },
-      data: { status: 'SUSPENDED' },
-    });
+    const tenant = await this.close(id, { status: 'SUSPENDED' });
     await this.audit.record('tenant.suspended', { tenantId: id });
     return tenant;
   }

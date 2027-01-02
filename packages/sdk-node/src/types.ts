@@ -24,6 +24,16 @@ export interface EvoPlatformOptions {
   clientId?: string;
   /** Client secret of this app. Server-side only — never ship to a browser. */
   clientSecret?: string;
+  /**
+   * The address of the visitor being served, for the platform's rate limit
+   * and audit log. Without it the platform sees only this app's server, and
+   * every visitor shares one sign-in budget. Called once per `/auth/*`
+   * request; sent only when clientId and clientSecret are set, because the
+   * platform believes it only beside them. Return undefined when unknown.
+   *
+   * Return the address your own proxy recorded, not one the visitor can write.
+   */
+  visitorIp?: () => string | undefined | Promise<string | undefined>;
   /** Expected JWT issuer. Default: "evoplatform". */
   issuer?: string;
   /** JWKS cache lifetime in ms. Default: 10 minutes. */

@@ -2,12 +2,28 @@
 // Created by Kelly Michels · dev@evomedia.net
 // Licensed under the MIT License. See LICENSE.
 
-import { ConflictException } from '@nestjs/common';
+import { ConflictException, NotFoundException } from '@nestjs/common';
 import { UsersService } from './users.service';
 
 const audit = { record: jest.fn().mockResolvedValue(undefined) };
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
-const makeSvc = (prisma: any) => new UsersService(prisma, audit as any);
+const makeSvc = (prisma: any) => {
+  // A transaction runs against the same fake, plus what every path touches.
+  prisma.$transaction ??= jest.fn(async (fn: (tx: unknown) => unknown) => fn(prisma));
+  prisma.$executeRaw ??= jest.fn().mockResolvedValue(1);
+  prisma.refreshToken ??= { updateMany: jest.fn().mockResolvedValue({ count: 0 }) };
+  prisma.passkeyCredential ??= { deleteMany: jest.fn().mockResolvedValue({ count: 0 }) };
+  prisma.invite ??= { deleteMany: jest.fn().mockResolvedValue({ count: 0 }) };
+  return new UsersService(prisma, audit as any);
+};
+
+/** The data of the update that changed the account, not the one that ended
+ *  its sessions. */
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+const accountUpdate = (prisma: any) =>
+  prisma.user.update.mock.calls
+    .map(([arg]: [{ data: Record<string, unknown> }]) => arg.data)
+    .find((data: Record<string, unknown>) => !('sessionsEndedAt' in data));
 
 beforeEach(() => jest.clearAllMocks());
 
@@ -52,7 +68,7 @@ describe('UsersService last-platform-admin guard', () => {
   it('allows deleting a platform admin when another one remains', async () => {
     const prisma = makeAdminPrisma(lastAdmin, 1);
     await makeSvc(prisma).remove('u1');
-    expect(prisma.user.update.mock.calls[0][0].data.deletedAt).toBeInstanceOf(Date);
+    expect(accountUpdate(prisma).deletedAt).toBeInstanceOf(Date);
   });
 
   it('refuses to demote the only platform admin', async () => {
@@ -137,8 +153,11 @@ function makePurgePrisma(user: Record<string, unknown> | null) {
       findUnique: jest.fn().mockResolvedValue(user),
       delete: jest.fn().mockResolvedValue({}),
     },
-    auditEvent: { updateMany: jest.fn().mockResolvedValue({ count: 2 }) },
-    $transaction: jest.fn(async (ops: unknown[]) => Promise.all(ops as Promise<unknown>[])),
+    auditEvent: {
+      updateMany: jest.fn().mockResolvedValue({ count: 2 }),
+      findMany: jest.fn().mockResolvedValue([]),
+      update: jest.fn().mockResolvedValue({}),
+    },
   };
 }
 
@@ -158,6 +177,26 @@ describe('UsersService.purge', () => {
     });
     expect(prisma.user.delete).toHaveBeenCalledWith({ where: { id: 'u1' } });
     expect(audit.record).toHaveBeenCalledWith('user.purged', { tenantId: 't1' });
+  });
+
+  it('erases current and former addresses from the audit detail', async () => {
+    const prisma = makePurgePrisma({ id: 'u1', tenantId: 't1', email: 'new@x.co', deletedAt: new Date() });
+    const changed = { id: 'e1', detail: { from: 'old@x.co', to: 'new@x.co' } };
+    const invited = { id: 'e2', detail: { memberId: 'u1', email: 'old@x.co' } };
+    prisma.auditEvent.findMany.mockResolvedValueOnce([changed]).mockResolvedValueOnce([changed, invited]);
+
+    await makeSvc(prisma).purge('u1');
+
+    // Only this workspace's rows: the address elsewhere is another account.
+    expect(prisma.auditEvent.findMany.mock.calls[1][0].where.tenantId).toBe('t1');
+    expect(prisma.auditEvent.update).toHaveBeenCalledWith({
+      where: { id: 'e1' },
+      data: { detail: { from: '[erased]', to: '[erased]' } },
+    });
+    expect(prisma.auditEvent.update).toHaveBeenCalledWith({
+      where: { id: 'e2' },
+      data: { detail: { memberId: 'u1', email: '[erased]' } },
+    });
   });
 });
 
@@ -182,7 +221,7 @@ describe("UsersService.update email", () => {
   it("changes the address and lowercases it", async () => {
     const prisma = makeEmailPrisma(EXISTING);
     await makeSvc(prisma).update("u1", { email: "New@Evomedia.NET" });
-    expect(prisma.user.update.mock.calls[0][0].data.email).toBe("new@evomedia.net");
+    expect(accountUpdate(prisma).email).toBe("new@evomedia.net");
   });
 
   it("rejects an address already used in the same tenant", async () => {
@@ -205,7 +244,7 @@ describe("UsersService.update email", () => {
     // the account out - including a platform admin renaming their own account.
     const prisma = makeEmailPrisma(EXISTING);
     await makeSvc(prisma).update("u1", { email: "new@example.com" });
-    expect(prisma.user.update.mock.calls[0][0].data).not.toHaveProperty("emailVerifiedAt");
+    expect(accountUpdate(prisma)).not.toHaveProperty("emailVerifiedAt");
   });
 
   it("audits the change with both addresses", async () => {
@@ -273,5 +312,65 @@ describe('UsersService.update revokes sessions', () => {
     await makeSvc(prisma).update('u1', { firstName: 'Renamed' });
 
     expect(prisma.refreshToken.updateMany).not.toHaveBeenCalled();
+  });
+
+  it('ends sessions when the address changes: the account is another mailbox now', async () => {
+    const prisma = { ...makePrisma(), refreshToken: { updateMany: jest.fn().mockResolvedValue({ count: 1 }) } };
+    (prisma.user as Record<string, unknown>).findFirst = jest.fn().mockResolvedValue(null);
+    await makeSvc(prisma).update('u1', { email: 'other@b.test' });
+    expect(prisma.refreshToken.updateMany).toHaveBeenCalled();
+    expect(prisma.user.update).toHaveBeenCalledWith({
+      where: { id: 'u1' },
+      data: { sessionsEndedAt: expect.any(Date) },
+    });
+  });
+
+  it('removes passkeys with the old password, unless told to keep them', async () => {
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const prisma: any = makePrisma();
+    await makeSvc(prisma).update('u1', { password: 'a new long passphrase', keepPasskeys: true });
+    expect(prisma.passkeyCredential.deleteMany).not.toHaveBeenCalled();
+    prisma.passkeyCredential.deleteMany.mockResolvedValue({ count: 2 });
+    await makeSvc(prisma).update('u1', { password: 'a new long passphrase' });
+    expect(prisma.passkeyCredential.deleteMany).toHaveBeenCalledWith({ where: { userId: 'u1' } });
+    expect(audit.record).toHaveBeenCalledWith(
+      'auth.passkeys_removed',
+      expect.objectContaining({ detail: { count: 2, reason: 'password_changed' } }),
+    );
+  });
+});
+
+describe('UsersService removal and ids', () => {
+  it('ends sessions and withdraws open invites on removal, and ends sessions again on restore', async () => {
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const prisma: any = makeAdminPrisma({ id: 'u2', isPlatformAdmin: false, deletedAt: null }, 1);
+    const svc = makeSvc(prisma);
+    await svc.remove('u2');
+    expect(prisma.refreshToken.updateMany).toHaveBeenCalledTimes(1);
+    expect(prisma.invite.deleteMany).toHaveBeenCalledWith({
+      where: { invitedById: 'u2', acceptedAt: null },
+    });
+    await svc.restore('u2');
+    expect(prisma.refreshToken.updateMany).toHaveBeenCalledTimes(2);
+  });
+
+  it('takes the lock before counting the admins that remain', async () => {
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const prisma: any = makeAdminPrisma(lastAdmin, 1);
+    await makeSvc(prisma).remove('u1');
+    expect(prisma.$executeRaw.mock.invocationCallOrder[0]).toBeLessThan(
+      prisma.user.count.mock.invocationCallOrder[0],
+    );
+  });
+
+  it('404s on an unknown role or workspace instead of failing on the foreign key', async () => {
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const prisma: any = makeAdminPrisma({ id: 'u2', isPlatformAdmin: false, deletedAt: null }, 1);
+    prisma.role = { count: jest.fn().mockResolvedValue(1) };
+    prisma.tenant = { findUnique: jest.fn().mockResolvedValue(null) };
+    await expect(makeSvc(prisma).setRoles('u2', ['r1', 'ghost'])).rejects.toBeInstanceOf(NotFoundException);
+    await expect(
+      makeSvc(prisma).create({ email: 'a@b.co', password: 'x', tenantId: 'ghost' }),
+    ).rejects.toBeInstanceOf(NotFoundException);
   });
 });

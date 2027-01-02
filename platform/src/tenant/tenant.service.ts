@@ -11,6 +11,7 @@ import {
 import bcrypt from 'bcryptjs';
 import { PrismaService } from '../core/prisma.service';
 import { AuditService } from '../audit/audit.service';
+import { cancelInvitesFrom, endSessions } from '../core/sessions';
 import { CreateMemberDto, UpdateMemberDto } from './dto';
 
 const MEMBER_FIELDS = {
@@ -148,6 +149,7 @@ export class TenantService {
       },
       select: MEMBER_FIELDS,
     });
+    if (existing.isTenantAdmin && dto.isTenantAdmin === false) await cancelInvitesFrom(this.prisma, id);
     await this.audit.record('tenant.member_updated', {
       tenantId,
       userId: actorId,
@@ -162,10 +164,17 @@ export class TenantService {
     if (id === actorId) {
       throw new ConflictException('You cannot deactivate your own account');
     }
-    const member = await this.prisma.user.update({
-      where: { id },
-      data: { deletedAt: new Date() },
-      select: MEMBER_FIELDS,
+    // Everything they could still act through goes with them: their sessions,
+    // so that restoring the account does not bring them back, and the invites
+    // they sent that nobody has accepted.
+    const member = await this.prisma.$transaction(async (tx) => {
+      await endSessions(tx, id);
+      await cancelInvitesFrom(tx, id);
+      return tx.user.update({
+        where: { id },
+        data: { deletedAt: new Date() },
+        select: MEMBER_FIELDS,
+      });
     });
     await this.audit.record('tenant.member_deactivated', {
       tenantId,
@@ -177,10 +186,10 @@ export class TenantService {
 
   async restore(tenantId: string, actorId: string, id: string) {
     await this.getMember(tenantId, id);
-    const member = await this.prisma.user.update({
-      where: { id },
-      data: { deletedAt: null },
-      select: MEMBER_FIELDS,
+    const member = await this.prisma.$transaction(async (tx) => {
+      // Again here, for accounts deactivated before deactivation ended sessions.
+      await endSessions(tx, id);
+      return tx.user.update({ where: { id }, data: { deletedAt: null }, select: MEMBER_FIELDS });
     });
     await this.audit.record('tenant.member_restored', {
       tenantId,

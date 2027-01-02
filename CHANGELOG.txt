@@ -10,6 +10,30 @@ and the release moves them under its version.
 Unreleased
 ----------
 
+Added
+~~~~~
+
+- sdk: a visitorIp option (visitor_ip in Python) names the visitor an app is serving, so the platform's sign-in limit and audit log see that person rather than the app's server. The Next.js template sets it. An app that does not set it behaves as before, with one budget for all its visitors
+- auth: a password reset or an admin-set password also removes the account's passkeys. Both forms have a box to keep them, and the API takes keepPasskeys
+
+Changed
+~~~~~~~
+
+- auth: the platform's own API checks the account behind an access token on every request, so deactivation, demotion, suspension and a password or email change take effect at once there. Apps still verify tokens offline
+- auth: a deactivated account's sessions and unaccepted invites end with it, and restoring the account does not bring them back. An invite also needs its sender to still be an admin when it is accepted
+- auth: changing an account's email address ends its sessions and any reset or verification link sent to the old address. Verification links sent before this release stop working and can be sent again
+- console: suspending or deleting the workspace that holds the only usable platform admin is refused, and so is the second of two simultaneous demotions. The bootstrap variables now work when the only admins left cannot sign in
+- billing-only sign-in: it applies to a workspace login that names no app, once every app has lapsed, and it no longer depends on the order of the workspace and app checks
+
+Fixed
+~~~~~
+
+- auth: of several refreshes of one token at the same moment, one succeeds
+- passkeys: a sign-in answer works once, and the sign-in options look the same for every address
+- invites: a double click on accept answers "already has an account" instead of a server error
+- tenants: a new workspace is not given deleted apps
+- users: erasing a person also blanks their addresses in the audit log. An unknown role or workspace id answers 404
+
 v0.0.1.0.50 - 2027-01-01
 ------------------------
 

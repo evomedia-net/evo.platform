@@ -35,6 +35,8 @@ const SHELL_STYLE = `
   .err { color: #a33; min-height: 18px; font-size: 13px; }
   input { width: 100%; box-sizing: border-box; margin: 6px 0; padding: 9px 10px;
     border: 1px solid #9fbadd; border-radius: 6px; font-size: 14px; }
+  label.check { display: block; margin: 8px 0 0; font-size: 13px; line-height: 1.4; text-align: left; }
+  label.check input { width: auto; margin: 0 4px 0 0; }
   button { width: 100%; margin-top: 10px; padding: 10px; border: 0; border-radius: 6px;
     background: #336699; color: #fff; font-size: 14px; font-weight: 600; cursor: pointer; }
   button:hover { background: #003366; }
@@ -132,6 +134,7 @@ export function resetFormPage(token: string, product?: string, signInUrl?: strin
     <form id="f" data-flow="reset" data-token="${escapeHtml(token)}" data-min="${PASSWORD_MIN_LENGTH}" data-signin-url="${escapeHtml(home)}">
       ${passwordField('pw', 'New password')}
       ${passwordField('pw2', 'Confirm new password')}
+      <label class="check"><input id="rmpk" type="checkbox" checked /> Also remove the passkeys on this account. Untick only if you recognise them all.</label>
       <p class="err" id="err"></p>
       <button type="submit">Reset password</button>
     </form>

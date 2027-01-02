@@ -76,7 +76,7 @@
       body: JSON.stringify(
         invite
           ? { token, password: pw, firstName: field('fn'), lastName: field('ln') }
-          : { token, password: pw },
+          : { token, password: pw, keepPasskeys: !document.getElementById('rmpk').checked },
       ),
     });
     if (res.ok) {

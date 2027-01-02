@@ -49,7 +49,10 @@ function makeDeps(user: Partial<typeof baseUser> | null = {}) {
         update: jest.fn().mockResolvedValue(row),
       },
       refreshToken: { updateMany: jest.fn().mockResolvedValue({ count: 2 }) },
-      $transaction: jest.fn().mockResolvedValue([]),
+      passkeyCredential: { deleteMany: jest.fn().mockResolvedValue({ count: 1 }) },
+      $transaction: jest.fn(async function (this: unknown, fn: (tx: unknown) => unknown): Promise<unknown> {
+        return fn(this);
+      }),
     },
     email: { send: jest.fn().mockResolvedValue({ ok: true, messageId: 'm1' }) },
   };
@@ -70,8 +73,10 @@ const templates = () =>
     audit as any,
   );
 
-const resetSecret = (id: string, passwordHash: string) =>
-  createHmac('sha256', config.secretKey).update(`reset:${id}:${passwordHash}`).digest('hex');
+const resetSecret = (id: string, passwordHash: string, email = baseUser.email) =>
+  createHmac('sha256', config.secretKey)
+    .update(`reset:${id}:${passwordHash}:${email}`)
+    .digest('hex');
 
 beforeAll(() => keys.loadOrGenerate(mkdtempSync(join(tmpdir(), 'evokeys-'))));
 beforeEach(() => jest.clearAllMocks());
@@ -102,11 +107,20 @@ describe('email verification', () => {
 
   it('confirm marks the mailbox proven', async () => {
     const deps = makeDeps();
-    const token = keys.sign({ purpose: 'email_verify', sub: 'u1' }, 60);
+    const token = keys.sign({ purpose: 'email_verify', sub: 'u1', email: baseUser.email }, 60);
     await makeSvc(deps).confirmVerification(token);
     expect(deps.prisma.user.update).toHaveBeenCalledWith(
       expect.objectContaining({ data: { emailVerifiedAt: expect.any(Date) } }),
     );
+  });
+
+  it('a link sent to an address the account has left proves nothing', async () => {
+    const deps = makeDeps({ email: 'new@acme.example' });
+    for (const email of [baseUser.email, undefined]) {
+      const token = keys.sign({ purpose: 'email_verify', sub: 'u1', email }, 60);
+      await expect(makeSvc(deps).confirmVerification(token)).rejects.toBeInstanceOf(BadRequestException);
+    }
+    expect(deps.prisma.user.update).not.toHaveBeenCalled();
   });
 
   it('rejects tokens with the wrong purpose or bad signature', async () => {
@@ -203,6 +217,31 @@ describe('password reset', () => {
       expect.objectContaining({ where: { userId: 'u1', revokedAt: null } }),
     );
     expect(audit.record).toHaveBeenCalledWith('auth.password_reset', expect.anything());
+    // A passkey is a credential too, so it goes with the password.
+    expect(deps.prisma.passkeyCredential.deleteMany).toHaveBeenCalledWith({ where: { userId: 'u1' } });
+    expect(deps.prisma.user.update).toHaveBeenCalledWith({
+      where: { id: 'u1' },
+      data: { sessionsEndedAt: expect.any(Date) },
+    });
+  });
+
+  it('keeps passkeys only when asked to', async () => {
+    const deps = makeDeps();
+    const token = jwt.sign({ purpose: 'password_reset', sub: 'u1' }, resetSecret('u1', 'HASH-1'), {
+      expiresIn: 60,
+    });
+    await makeSvc(deps).resetPassword(token, 'N3w!!pass99$', true);
+    expect(deps.prisma.passkeyCredential.deleteMany).not.toHaveBeenCalled();
+  });
+
+  it('a link dies once the address changes', async () => {
+    const deps = makeDeps({ email: 'new@acme.example' });
+    const token = jwt.sign({ purpose: 'password_reset', sub: 'u1' }, resetSecret('u1', 'HASH-1'), {
+      expiresIn: 60,
+    });
+    await expect(makeSvc(deps).resetPassword(token, 'N3w!!pass99$')).rejects.toBeInstanceOf(
+      BadRequestException,
+    );
   });
 
   it('a token dies once the password hash changes (single-use)', async () => {

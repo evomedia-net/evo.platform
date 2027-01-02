@@ -25,7 +25,12 @@ Setup
       platformUrl: process.env.PLATFORM_URL!,      // e.g. https://platform.example.com
       clientId: process.env.EVO_CLIENT_ID,         // from the platform admin
       clientSecret: process.env.EVO_CLIENT_SECRET, // server-side only
+      visitorIp: () => currentRequestIp(),         // your function; see below
     });
+
+visitorIp answers the address of the visitor being served, as your own proxy
+recorded it. The platform limits sign-in attempts by address, and without this it
+sees only your server, so one visitor can use up the budget for all of them.
 
 Verifying requests
 ------------------

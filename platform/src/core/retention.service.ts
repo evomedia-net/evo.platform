@@ -46,6 +46,8 @@ export class RetentionService implements OnModuleInit, OnModuleDestroy {
           })
         ).count;
       }
+      // Answered passkey challenges matter only until the challenge expires.
+      await this.prisma.passkeyChallengeUse.deleteMany({ where: { expiresAt: { lt: now } } });
       if (result.auditEvents || result.refreshTokens) {
         this.log.log(
           `retention sweep: removed ${result.auditEvents} audit events, ${result.refreshTokens} refresh tokens`,
