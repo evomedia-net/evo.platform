@@ -8,6 +8,14 @@ and the release moves them under its version.
 
 ## Unreleased
 
+### Fixed
+
+- **template:** when a trial or grace period ends, the workspace's admins see the billing page and nothing else until the payment lands. The app used to open as normal for them
+- **template:** standalone accounts: changing or resetting a password signs out the account's other sessions. Run the migration, `20270102000000_session_version`
+- **template:** sync: one change the database refuses no longer blocks the rest of the queue, and the sync button says when a change could not be saved
+- **template:** sync: a project that comes back after being deleted on another device brings its tasks with it there too
+- **template:** sync: a first sync of more than one page finishes after old deletions have been purged
+
 ## v0.0.1.0.50 - 2027-01-01
 
 ### Added

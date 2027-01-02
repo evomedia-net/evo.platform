@@ -21,7 +21,7 @@ vi.mock("next/navigation", () => ({
 
 import { auth } from "@/auth";
 import { redirect } from "next/navigation";
-import { requireApiSession, verifySession } from "./dal";
+import { BILLING_ONLY, requireApiSession, verifySession } from "./dal";
 
 beforeEach(() => vi.clearAllMocks());
 
@@ -44,6 +44,7 @@ describe("verifySession", () => {
       tenantId: "t1",
       role: "MEMBER",
       email: "",
+      billingOnly: false,
     });
 
     vi.mocked(auth).mockResolvedValue({
@@ -54,6 +55,16 @@ describe("verifySession", () => {
 });
 
 describe("requireApiSession", () => {
+  it("closes every route to a billing-only session unless the route is for paying", async () => {
+    vi.mocked(auth).mockResolvedValue({
+      user: { id: "u1", tenantId: "t1", billingOnly: true },
+    } as never);
+    const thrown = (await requireApiSession().catch((e) => e)) as Response;
+    expect(thrown.status).toBe(403);
+    expect(await thrown.json()).toEqual({ error: BILLING_ONLY });
+    expect(await requireApiSession({ allowBillingOnly: true })).toMatchObject({ billingOnly: true });
+  });
+
   it("throws a ready-to-return 401 Response with no session", async () => {
     vi.mocked(auth).mockResolvedValue(null as never);
     const thrown = await requireApiSession().catch((e) => e);
@@ -77,6 +88,7 @@ describe("requireApiSession", () => {
       tenantId: "t1",
       role: "MEMBER",
       email: "",
+      billingOnly: false,
     });
   });
 });

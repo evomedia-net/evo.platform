@@ -9,6 +9,7 @@ import { isPlatformMode } from "@/lib/platform";
 import { TenantProvider } from "@/components/TenantProvider";
 import { SyncStatusButton } from "@/components/SyncStatusButton";
 import { SignOutButton } from "@/components/SignOutButton";
+import { BillingCard } from "@/components/members/BillingCard";
 import { signOutAction } from "./signout-action";
 
 export default async function AppLayout({ children }: { children: React.ReactNode }) {
@@ -32,23 +33,46 @@ export default async function AppLayout({ children }: { children: React.ReactNod
             {PRODUCT_NAME}
           </Link>
           <div className="ml-auto flex items-center gap-2">
-            {isPlatformMode() && (
+            {isPlatformMode() && !session.billingOnly && (
               <Link href="/members" className="text-sm text-zinc-500 hover:text-zinc-800 px-2">
                 Members
               </Link>
             )}
-            <SyncStatusButton />
-            <Link
-              href="/settings/account"
-              className="text-sm text-zinc-500 hover:text-zinc-800 px-2"
-            >
-              {session.email}
-            </Link>
+            {session.billingOnly ? (
+              <span className="text-sm text-zinc-500 px-2">{session.email}</span>
+            ) : (
+              <>
+                <SyncStatusButton />
+                <Link
+                  href="/settings/account"
+                  className="text-sm text-zinc-500 hover:text-zinc-800 px-2"
+                >
+                  {session.email}
+                </Link>
+              </>
+            )}
             {/* Clears this tenant's browser database before the session ends (#167). */}
             <SignOutButton action={signOutAction} />
           </div>
         </header>
-        <main className="flex-1 p-4 md:p-6 max-w-3xl w-full mx-auto">{children}</main>
+        <main className="flex-1 p-4 md:p-6 max-w-3xl w-full mx-auto">
+          {session.billingOnly ? (
+            <div className="space-y-4">
+              <div>
+                <h1 className="text-2xl font-bold tracking-tight text-zinc-900">
+                  This workspace needs a subscription
+                </h1>
+                <p className="text-sm text-zinc-500 mt-1">
+                  Your data is safe. Subscribe or update the payment method, and everyone in the
+                  workspace can work again. If you have just paid, reload this page.
+                </p>
+              </div>
+              <BillingCard />
+            </div>
+          ) : (
+            children
+          )}
+        </main>
       </div>
     </TenantProvider>
   );

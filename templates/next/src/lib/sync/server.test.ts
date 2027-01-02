@@ -13,6 +13,7 @@ import { applyMutations, pullChanges } from "./server";
 import type { SyncMutation } from "./protocol";
 
 const tx = {
+  $executeRaw: vi.fn(),
   project: {
     findUnique: vi.fn(),
     upsert: vi.fn(),
@@ -24,6 +25,7 @@ const tx = {
     findUnique: vi.fn(),
     upsert: vi.fn(),
     update: vi.fn(),
+    updateMany: vi.fn(),
     findMany: vi.fn(),
   },
 };
@@ -92,6 +94,20 @@ describe("applyMutations: projects", () => {
       },
       update: { name: "Roof", description: "north", status: "Active", deletedAt: null },
     });
+  });
+
+  it("sends the tasks again when a deleted project comes back", async () => {
+    tx.project.findUnique.mockResolvedValue({ id: "p1", tenantId: TENANT, deletedAt: new Date() });
+    await applyMutations(T(), TENANT, [projectUpsert()]);
+    expect(tx.task.updateMany).toHaveBeenCalledWith({
+      where: { projectId: "p1", tenantId: TENANT, deletedAt: null },
+      data: { updatedAt: expect.any(Date) },
+    });
+
+    tx.task.updateMany.mockClear();
+    tx.project.findUnique.mockResolvedValue({ id: "p1", tenantId: TENANT, deletedAt: null });
+    await applyMutations(T(), TENANT, [projectUpsert()]);
+    expect(tx.task.updateMany).not.toHaveBeenCalled();
   });
 
   it("defaults a missing description to null", async () => {
@@ -192,7 +208,21 @@ describe("applyMutations: batch", () => {
       projectUpsert({ seq: 2, id: "p2" }),
     ]);
     expect(out).toEqual({ applied: [2], rejected: [{ seq: 1, reason: "invalid" }] });
+    // Without the rollback PostgreSQL would refuse everything after the failure.
+    expect(tx.$executeRaw.mock.calls.map(([sql]) => sql[0])).toEqual([
+      "SAVEPOINT mutation",
+      "ROLLBACK TO SAVEPOINT mutation",
+      "SAVEPOINT mutation",
+    ]);
     expect(error).toHaveBeenCalledWith("[sync] mutation failed", { seq: 1, id: "p1" }, expect.any(Error));
+    error.mockRestore();
+  });
+
+  it("gives the whole batch back when it is the connection that failed", async () => {
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    tx.project.upsert.mockRejectedValueOnce(new Error("connection lost"));
+    tx.$executeRaw.mockResolvedValueOnce(0).mockRejectedValueOnce(new Error("connection lost"));
+    await expect(applyMutations(T(), TENANT, [projectUpsert()])).rejects.toThrow("connection lost");
     error.mockRestore();
   });
 });

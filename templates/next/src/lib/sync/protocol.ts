@@ -56,6 +56,14 @@ export interface SyncRequestV2 {
   clientId: string;
   /** String-encoded BigInt; "0" for a first sync. */
   cursor: string;
+  /**
+   * The `horizon` the server answered with when this replica was started from
+   * "0". While it is still the server's horizon, nothing has been purged that
+   * this replica could have missed, however low its cursor is. Without it a
+   * first sync of more than one page was sent back to the start every time
+   * its cursor was below the horizon.
+   */
+  horizon?: string;
   pullLimit?: number;
   mutations: SyncMutation[];
 }
@@ -93,6 +101,8 @@ export interface SyncResponseV2 {
   cursor: string;
   /** True when a pull page was truncated — client should loop immediately. */
   hasMore: boolean;
+  /** The server's GC horizon (string BigInt); see SyncRequestV2.horizon. */
+  horizon: string;
   /** True when the client cursor predates the tombstone GC horizon —
    *  client must wipe its tenant DB and re-pull from "0". */
   resyncRequired: boolean;
@@ -100,6 +110,9 @@ export interface SyncResponseV2 {
 
 /** The 409 error a request for another workspace's database is refused with. */
 export const WORKSPACE_MISMATCH = "workspace-mismatch";
+
+/** The 403 error while the workspace has lapsed; same value as in auth/dal. */
+export const BILLING_ONLY_ERROR = "billing-only";
 
 export const DEFAULT_PULL_LIMIT = 1000;
 export const MAX_PULL_LIMIT = 2000;

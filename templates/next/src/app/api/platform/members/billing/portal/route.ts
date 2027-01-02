@@ -8,7 +8,7 @@ import { memberProxyGate, platformErrorResponse } from "@/lib/member-proxy";
 
 /** Stripe billing portal for the workspace (payment method, invoices, cancel). */
 export async function POST(req: NextRequest) {
-  const gate = await memberProxyGate(req);
+  const gate = await memberProxyGate(req, { allowBillingOnly: true });
   if (gate.res) return gate.res;
   try {
     const claims = await getPlatform().verifyToken(gate.token);

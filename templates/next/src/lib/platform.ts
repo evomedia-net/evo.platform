@@ -168,13 +168,14 @@ export async function provisionFromPlatform(result: LoginResult) {
     active: true,
     tenantAdmin: claims.tenant_admin,
     roles: claims.roles,
+    billingOnly: result.user.billingOnly === true,
   });
 
   // The tenant is returned, not looked up later: the session must be bound to
   // the workspace that was actually authenticated against. Resolving it from
   // the user's memberships instead is what let a second workspace's sign-in
   // land in the first one.
-  return { user, tenantId: tenant.id };
+  return { user, tenantId: tenant.id, billingOnly: result.user.billingOnly === true };
 }
 
 /**
@@ -189,6 +190,10 @@ export async function provisionFromPlatform(result: LoginResult) {
  * interval" into "on every request".
  */
 const STANDING_TTL_MS = 5 * 60_000;
+
+/** A billing-only answer is asked again sooner, so that an admin who has just
+ *  paid is let back in when they return from checkout. */
+const BILLING_ONLY_TTL_MS = 10_000;
 
 /**
  * How long to wait for the platform's answer. The question is asked from
@@ -240,7 +245,8 @@ export async function platformMemberStanding(
   tenantId: string,
 ): Promise<MemberStanding | null> {
   const known = standingMemo.get(standingKey(userId, tenantId));
-  if (known && Date.now() - known.at <= STANDING_TTL_MS) return known.standing;
+  const ttl = known?.standing?.billingOnly ? BILLING_ONLY_TTL_MS : STANDING_TTL_MS;
+  if (known && Date.now() - known.at <= ttl) return known.standing;
 
   const [user, tenant] = await Promise.all([
     prisma.user.findUnique({ where: { id: userId }, select: { platformUserId: true } }),

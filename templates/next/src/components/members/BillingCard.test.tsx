@@ -53,17 +53,44 @@ describe("BillingCard", () => {
     await waitFor(() => expect(window.location.href).toBe("https://stripe.test/session"));
   });
 
-  // 401 here means the sudo window lapsed, which is the common case and is
-  // fixable in one step — so say which step.
-  it("points at the sudo window when the proxy answers 401", async () => {
-    fetchMock.mockResolvedValue(reply(401, { error: "sudo-required" }));
+  const confirm = async (user: ReturnType<typeof userEvent.setup>) => {
+    await user.type(await screen.findByLabelText(/confirm your password/i), "pw");
+    await user.click(screen.getByRole("button", { name: "Continue" }));
+  };
+
+  // 401 here means the sudo window is closed, which is the common case. A
+  // lapsed workspace shows nothing but this card, so it asks for itself.
+  it("asks for the password on a 401, then carries on with the same button", async () => {
+    fetchMock
+      .mockResolvedValueOnce(reply(401, { error: "sudo-required" }))
+      .mockResolvedValueOnce(reply(200, { ok: true }));
+    const user = userEvent.setup();
+    render(<BillingCard />);
+
+    await user.click(manage());
+    await confirm(user);
+
+    await waitFor(() => expect(window.location.href).toBe("https://stripe.test/session"));
+    expect(fetchMock.mock.calls.map(([path]) => path)).toEqual([
+      "/api/platform/members/billing/portal",
+      "/api/platform/members/sudo",
+      "/api/platform/members/billing/portal",
+    ]);
+  });
+
+  it.each([
+    [401, /invalid password/i],
+    [429, /too many attempts/i],
+  ])("stays on the password step when it is answered %s", async (status, message) => {
+    fetchMock.mockResolvedValueOnce(reply(401, {})).mockResolvedValueOnce(reply(status, {}));
     const user = userEvent.setup();
     render(<BillingCard />);
 
     await user.click(subscribe());
+    await confirm(user);
 
-    expect(await screen.findByText(/unlock member management above first/i)).toBeTruthy();
-    expect(window.location.href).toBe("");
+    expect(await screen.findByText(message)).toBeTruthy();
+    expect(screen.getByLabelText(/confirm your password/i)).toBeTruthy();
   });
 
   it("passes the platform's own message through on any other failure", async () => {
@@ -130,17 +157,17 @@ describe("BillingCard", () => {
   });
 
   it("clears a previous error when the next attempt starts", async () => {
-    fetchMock.mockResolvedValueOnce(reply(401, {}));
+    fetchMock.mockResolvedValueOnce(reply(500, {}));
     const user = userEvent.setup();
     render(<BillingCard />);
 
     await user.click(subscribe());
-    expect(await screen.findByText(/unlock member management above first/i)).toBeTruthy();
+    expect(await screen.findByText(/billing is not available right now/i)).toBeTruthy();
 
     fetchMock.mockResolvedValue(reply(200, { url: "https://stripe.test/s" }));
     await user.click(manage());
     await waitFor(() =>
-      expect(screen.queryByText(/unlock member management above first/i)).toBeNull(),
+      expect(screen.queryByText(/billing is not available right now/i)).toBeNull(),
     );
   });
 });

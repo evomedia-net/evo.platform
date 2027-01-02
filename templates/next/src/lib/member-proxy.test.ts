@@ -34,7 +34,7 @@ function req(cookie?: string): NextRequest {
 beforeEach(() => {
   vi.clearAllMocks();
   vi.mocked(isPlatformMode).mockReturnValue(true);
-  vi.mocked(requireApiSession).mockResolvedValue({ userId: "u1", tenantId: "t1", role: "ADMIN", email: "" });
+  vi.mocked(requireApiSession).mockResolvedValue({ userId: "u1", tenantId: "t1", role: "ADMIN", email: "", billingOnly: false });
   vi.mocked(sudoTokenFor).mockImplementation(
     async (r, cookie) => r.cookies.get(cookie)?.value ?? null,
   );

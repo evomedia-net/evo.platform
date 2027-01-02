@@ -44,6 +44,10 @@ export async function applyMutations(
   const now = new Date();
 
   for (const m of mutations) {
+    // Each row is saved on its own. Once a statement fails, PostgreSQL refuses
+    // everything else in the transaction, so without this one bad row failed
+    // the whole batch, and the same batch again on every retry.
+    await tx.$executeRaw`SAVEPOINT mutation`;
     try {
       if (m.table === "project") {
         if (m.op === "upsert") {
@@ -68,6 +72,15 @@ export async function applyMutations(
             create: { id: m.id, tenantId, ...fields },
             update: fields,
           });
+          if (existing?.deletedAt) {
+            // The project is back, and its tasks with it. A device that saw
+            // the deletion dropped them, and its cursor is already past them,
+            // so they are written again to be sent again.
+            await tx.task.updateMany({
+              where: { projectId: m.id, tenantId, deletedAt: null },
+              data: { updatedAt: now },
+            });
+          }
           applied.push(m.seq);
         } else {
           // delete → tombstone
@@ -129,7 +142,9 @@ export async function applyMutations(
         }
       }
     } catch (err) {
-      // A single bad mutation must not poison the batch.
+      // A single bad mutation must not poison the batch. If the connection is
+      // what failed, this throws too, and the client keeps its whole queue.
+      await tx.$executeRaw`ROLLBACK TO SAVEPOINT mutation`;
       console.error("[sync] mutation failed", { seq: m.seq, id: m.id }, err);
       rejected.push({ seq: m.seq, reason: "invalid" });
     }

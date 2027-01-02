@@ -13,7 +13,7 @@ import { memberProxyGate, platformErrorResponse } from "@/lib/member-proxy";
  * credentials rather than the user's token.
  */
 export async function POST(req: NextRequest) {
-  const gate = await memberProxyGate(req);
+  const gate = await memberProxyGate(req, { allowBillingOnly: true });
   if (gate.res) return gate.res;
   try {
     const claims = await getPlatform().verifyToken(gate.token);

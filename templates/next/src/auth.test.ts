@@ -260,6 +260,7 @@ describe("jwt callback", () => {
     vi.mocked(prisma.membership.findUnique).mockResolvedValue({
       tenantId: "t1",
       role: "MEMBER",
+      user: { sessionVersion: 0 },
     } as never);
     const stale = { uid: "u1", tenantId: "t1", role: "ADMIN", roleCheckedAt: Date.now() - 120_000 };
 
@@ -277,6 +278,7 @@ describe("jwt callback", () => {
     vi.mocked(prisma.membership.findUnique).mockResolvedValue({
       tenantId: "t1",
       role: "MEMBER",
+      user: { sessionVersion: 0 },
     } as never);
     await jwt()({ token: { uid: "u1", tenantId: "t1", role: "ADMIN" } });
     expect(prisma.membership.findUnique).toHaveBeenCalledTimes(1);
@@ -285,6 +287,30 @@ describe("jwt callback", () => {
     const fresh = { uid: "u1", tenantId: "t1", role: "ADMIN", roleCheckedAt: Date.now() };
     expect(await jwt()({ token: { ...fresh } })).toEqual(fresh);
     expect(prisma.membership.findUnique).not.toHaveBeenCalled();
+  });
+
+  it("ends a session made before the last password change", async () => {
+    const row = (sessionVersion: number) =>
+      vi.mocked(prisma.membership.findUnique).mockResolvedValue({
+        tenantId: "t1",
+        role: "OWNER",
+        user: { sessionVersion },
+      } as never);
+    const open = { uid: "u1", tenantId: "t1", role: "OWNER", roleCheckedAt: 0 };
+
+    row(1);
+    expect((await jwt()({ token: { ...open } })).tenantId).toBeNull();
+    expect((await jwt()({ token: { ...open, sessionVersion: 0 } })).tenantId).toBeNull();
+    expect((await jwt()({ token: { ...open, sessionVersion: 1 } })).tenantId).toBe("t1");
+    // A session from before the version existed stays until the first change.
+    row(0);
+    expect((await jwt()({ token: { ...open } })).tenantId).toBe("t1");
+  });
+
+  it("carries the version the password was checked with", async () => {
+    vi.mocked(prisma.membership.findFirst).mockResolvedValue({ tenantId: "t1", role: "OWNER" } as never);
+    const token = await jwt()({ token: {}, user: { id: "u1", sessionVersion: 3 } });
+    expect(token.sessionVersion).toBe(3);
   });
 
   it("passes a token with no scope straight through", async () => {
@@ -312,8 +338,22 @@ describe("jwt callback", () => {
       vi.mocked(platformMemberStanding).mockResolvedValue(answer(true));
       const token = openSession();
 
-      expect(await jwt()({ token: { ...token } })).toEqual(token);
+      expect(await jwt()({ token: { ...token } })).toEqual({ ...token, billingOnly: false });
       expect(platformMemberStanding).toHaveBeenCalledWith("u1", "t1");
+    });
+
+    it("is billing-only from sign-in, and follows the platform's answer after that", async () => {
+      vi.mocked(prisma.membership.findUnique).mockResolvedValue({ tenantId: "t1", role: "ADMIN" } as never);
+      const user = { id: "u1", tenantId: "t1", billingOnly: true };
+      const token = await jwt()({ token: {}, user });
+      expect(token.billingOnly).toBe(true);
+
+      vi.mocked(platformMemberStanding).mockResolvedValue(null);
+      expect((await jwt()({ token: { ...token } })).billingOnly).toBe(true);
+      vi.mocked(platformMemberStanding).mockResolvedValue({ ...answer(true), billingOnly: false });
+      expect((await jwt()({ token: { ...token } })).billingOnly).toBe(false);
+      vi.mocked(platformMemberStanding).mockResolvedValue({ ...answer(true), billingOnly: true });
+      expect((await jwt()({ token: openSession() })).billingOnly).toBe(true);
     });
 
     it("drops the scope when the platform says the member is not active", async () => {
@@ -355,6 +395,7 @@ describe("jwt callback", () => {
       vi.mocked(prisma.membership.findUnique).mockResolvedValue({
         tenantId: "t1",
         role: "MEMBER",
+        user: { sessionVersion: 0 },
       } as never);
 
       const token = await jwt()({ token: { ...openSession(), roleCheckedAt: 0 } });
@@ -366,6 +407,7 @@ describe("jwt callback", () => {
       vi.mocked(prisma.membership.findUnique).mockResolvedValue({
         tenantId: "t1",
         role: "MEMBER",
+        user: { sessionVersion: 0 },
       } as never);
 
       await jwt()({ token: {}, user: { id: "u1", tenantId: "t1" } });
@@ -389,12 +431,12 @@ describe("session callback", () => {
       session: { user: { email: "a@b.c" } },
       token: { uid: "u1", tenantId: "t1", role: "ADMIN" },
     });
-    expect(out.user).toEqual({ email: "a@b.c", id: "u1", tenantId: "t1", role: "ADMIN" });
+    expect(out.user).toEqual({ email: "a@b.c", id: "u1", tenantId: "t1", role: "ADMIN", billingOnly: false });
   });
 
   it("defaults missing claims rather than leaving undefined behind", async () => {
     const out = await session()({ session: { user: {} }, token: {} });
-    expect(out.user).toEqual({ id: "", tenantId: null, role: null });
+    expect(out.user).toEqual({ id: "", tenantId: null, role: null, billingOnly: false });
   });
 
   it("leaves a session with no user untouched", async () => {

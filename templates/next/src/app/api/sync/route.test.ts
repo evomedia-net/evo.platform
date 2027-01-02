@@ -125,6 +125,7 @@ describe("POST /api/sync", () => {
       rejected: [],
       changes: { projects: [{ id: "p1" }], tasks: [{ id: "t1" }] },
       cursor: "42",
+      horizon: "0",
       hasMore: true,
       resyncRequired: false,
     });
@@ -150,9 +151,18 @@ describe("POST /api/sync", () => {
         rejected: [],
         changes: { projects: [], tasks: [] },
         cursor: "50",
+        horizon: "100",
         hasMore: false,
         resyncRequired: true,
       });
+    });
+
+    it("lets a replica started under this horizon finish, and no other", async () => {
+      h.tx.syncGcHorizon.findUnique.mockResolvedValue({ id: 1, horizon: BigInt(100) });
+      const ask = async (horizon: string) =>
+        (await (await POST(post({ ...base, cursor: "50", horizon }))).json()).resyncRequired;
+      expect(await ask("100")).toBe(false);
+      expect(await ask("90")).toBe(true);
     });
 
     it.each([

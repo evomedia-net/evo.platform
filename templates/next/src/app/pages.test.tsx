@@ -199,6 +199,19 @@ describe("the app layout", () => {
   });
 });
 
+describe("a lapsed workspace", () => {
+  it("shows its admin billing in place of any page", async () => {
+    vi.mocked(isPlatformMode).mockReturnValue(true);
+    vi.mocked(verifySession).mockResolvedValue({ ...session, billingOnly: true } as never);
+    const html = renderToStaticMarkup(await AppLayout({ children: <p>page</p> }));
+    expect(html).toContain("This workspace needs a subscription");
+    expect(html).not.toContain("<p>page</p>");
+    expect(html).not.toContain('href="/members"');
+    expect(html).not.toContain('href="/settings/account"');
+    expect(html).toContain("signout:wired");
+  });
+});
+
 describe("the members page", () => {
   it("requires a session before deciding anything", async () => {
     await MembersPage();
