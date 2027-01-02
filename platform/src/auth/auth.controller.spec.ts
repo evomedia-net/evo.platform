@@ -81,7 +81,7 @@ describe('AuthController delegation', () => {
     await ctrl.forgot({ email: 'a@b.c' } as never, '10.0.0.9');
     expect(flows.requestReset).toHaveBeenCalledWith({ email: 'a@b.c' }, '10.0.0.9');
     await ctrl.reset({ token: 't', password: 'p' } as never);
-    expect(flows.resetPassword).toHaveBeenCalledWith('t', 'p');
+    expect(flows.resetPassword).toHaveBeenCalledWith('t', 'p', false);
   });
 });
 

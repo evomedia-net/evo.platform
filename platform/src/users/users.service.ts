@@ -6,6 +6,9 @@ import { ConflictException, Injectable, NotFoundException } from '@nestjs/common
 import bcrypt from 'bcryptjs';
 import { PrismaService } from '../core/prisma.service';
 import { AuditService } from '../audit/audit.service';
+import { Prisma } from '@prisma/client';
+import { assertPlatformAdminRemains } from '../core/platform-admins';
+import { cancelInvitesFrom, endSessions } from '../core/sessions';
 import { CreateUserDto, UpdateUserDto } from './dto';
 
 const PUBLIC_FIELDS = {
@@ -23,6 +26,9 @@ const PUBLIC_FIELDS = {
   deletedAt: true,
   roles: { select: { role: { select: { id: true, name: true, appId: true } } } },
 } as const;
+
+/** Where audit detail holds an email address. */
+const ADDRESS_KEYS = ['email', 'from', 'to'];
 
 const PROFILE_KEYS = ['firstName', 'lastName', 'phone'] as const;
 
@@ -72,6 +78,10 @@ export class UsersService {
   async create(dto: CreateUserDto) {
     const email = dto.email.toLowerCase();
     const tenantId = dto.tenantId ?? null;
+    if (tenantId !== null) {
+      const tenant = await this.prisma.tenant.findUnique({ where: { id: tenantId } });
+      if (!tenant) throw new NotFoundException('Tenant not found');
+    }
     // Postgres treats NULLs as distinct in unique constraints, so enforce
     // (null tenant, email) uniqueness here rather than in the schema.
     const existing = await this.prisma.user.findFirst({ where: { tenantId, email } });
@@ -115,10 +125,6 @@ export class UsersService {
         if (clash) throw new ConflictException('A user with that email already exists');
       }
     }
-    // Demoting the last platform admin locks the console exactly as deleting
-    // them would, so it fails the same way.
-    if (dto.isPlatformAdmin === false) await this.assertNotLastPlatformAdmin(existing);
-
     // Recompute the display name when either name part changes, merging with
     // whatever's already stored so a single-field edit keeps the other half.
     let name: string | null | undefined;
@@ -130,46 +136,71 @@ export class UsersService {
     } else if (dto.name !== undefined) {
       name = dto.name;
     }
-    const user = await this.prisma.user.update({
-      where: { id },
-      data: {
-        ...profileData(dto),
-        ...(name !== undefined ? { name } : {}),
-        // emailVerifiedAt is deliberately NOT cleared. Sign-in is refused for
-        // an unverified mailbox, so clearing it would lock the account out
-        // until someone clicked a link — including the platform admin renaming
-        // their own account, who would then have no way back in. An admin
-        // typing the address is the same identity proof create() relies on.
-        ...(email !== undefined ? { email } : {}),
-        isPlatformAdmin: dto.isPlatformAdmin,
-        isTenantAdmin: dto.isTenantAdmin,
-        ...(dto.password ? { passwordHash: await bcrypt.hash(dto.password, 10) } : {}),
-      },
-      select: PUBLIC_FIELDS,
-    });
+    const passwordHash = dto.password ? await bcrypt.hash(dto.password, 10) : undefined;
+    const emailChanged = email !== undefined && email !== existing.email;
 
     // A password change is incident response: whoever knew the old one may
     // still hold a refresh token, and refresh rotates itself, so without this
     // an attacker keeps minting tokens for the full REFRESH_TOKEN_TTL_DAYS
     // while the admin believes the account is secured. The self-service reset
-    // already does this (account-flows.service.ts, "A reset means the old
-    // credentials may be compromised: end every session"); the admin path did
-    // not. Demoting a platform admin is the same argument.
-    if (dto.password || dto.isPlatformAdmin === false) {
-      const { count } = await this.prisma.refreshToken.updateMany({
-        where: { userId: id, revokedAt: null },
-        data: { revokedAt: new Date() },
+    // does the same. Demoting a platform admin is the same argument, and so is
+    // changing the address: the account now belongs to another mailbox.
+    const reason = dto.password
+      ? 'password_changed'
+      : existing.isPlatformAdmin && dto.isPlatformAdmin === false
+        ? 'admin_demoted'
+        : emailChanged
+          ? 'email_changed'
+          : null;
+
+    const { user, sessions, passkeys } = await this.prisma.$transaction(async (tx) => {
+      // Demoting the last platform admin locks the console exactly as deleting
+      // them would, so it fails the same way.
+      if (dto.isPlatformAdmin === false) await this.assertNotLastPlatformAdmin(tx, existing);
+      const sessions = reason ? await endSessions(tx, id) : 0;
+      // A passkey is a credential like the password: one added from a stolen
+      // session would go on signing in after the password changed.
+      const passkeys =
+        dto.password && !dto.keepPasskeys
+          ? (await tx.passkeyCredential.deleteMany({ where: { userId: id } })).count
+          : 0;
+      if (existing.isTenantAdmin && dto.isTenantAdmin === false) await cancelInvitesFrom(tx, id);
+      const user = await tx.user.update({
+        where: { id },
+        data: {
+          ...profileData(dto),
+          ...(name !== undefined ? { name } : {}),
+          // emailVerifiedAt is deliberately NOT cleared. Sign-in is refused for
+          // an unverified mailbox, so clearing it would lock the account out
+          // until someone clicked a link — including the platform admin renaming
+          // their own account, who would then have no way back in. An admin
+          // typing the address is the same identity proof create() relies on.
+          ...(email !== undefined ? { email } : {}),
+          isPlatformAdmin: dto.isPlatformAdmin,
+          isTenantAdmin: dto.isTenantAdmin,
+          ...(passwordHash ? { passwordHash } : {}),
+        },
+        select: PUBLIC_FIELDS,
       });
-      if (count > 0) {
-        await this.audit.record('auth.sessions_revoked', {
-          tenantId: existing.tenantId ?? undefined,
-          userId: id,
-          detail: { count, reason: dto.password ? 'password_changed' : 'admin_demoted' },
-        });
-      }
+      return { user, sessions, passkeys };
+    });
+
+    if (sessions > 0) {
+      await this.audit.record('auth.sessions_revoked', {
+        tenantId: existing.tenantId ?? undefined,
+        userId: id,
+        detail: { count: sessions, reason },
+      });
+    }
+    if (passkeys > 0) {
+      await this.audit.record('auth.passkeys_removed', {
+        tenantId: existing.tenantId ?? undefined,
+        userId: id,
+        detail: { count: passkeys, reason },
+      });
     }
 
-    if (email !== undefined && email !== existing.email) {
+    if (emailChanged) {
       // Recorded because it changes who can sign in. Both addresses are kept:
       // the old one is what makes an unexpected change traceable afterwards.
       await this.audit.record('user.email_changed', {
@@ -182,34 +213,31 @@ export class UsersService {
     return user;
   }
 
-  /**
-   * Refuse an action that would leave the platform with no way in. The admin
-   * console has no recovery path: with the last platform admin gone, tenants,
-   * apps and users can only be reached by editing the database directly.
-   */
-  private async assertNotLastPlatformAdmin(user: {
-    id: string;
-    isPlatformAdmin: boolean;
-    deletedAt: Date | null;
-  }) {
+  /** See assertPlatformAdminRemains. Must run in the transaction that makes
+   *  the change. */
+  private async assertNotLastPlatformAdmin(
+    tx: Prisma.TransactionClient,
+    user: { id: string; isPlatformAdmin: boolean; deletedAt: Date | null },
+  ) {
     if (!user.isPlatformAdmin || user.deletedAt) return;
-    const others = await this.prisma.user.count({
-      where: { isPlatformAdmin: true, deletedAt: null, id: { not: user.id } },
-    });
-    if (others === 0) {
-      throw new ConflictException(
-        'This is the last platform admin — promote another account before removing this one',
-      );
-    }
+    await assertPlatformAdminRemains(
+      tx,
+      { id: user.id },
+      'This is the last platform admin — promote another account before removing this one',
+    );
   }
 
   async remove(id: string) {
     const existing = await this.get(id);
-    await this.assertNotLastPlatformAdmin(existing);
-    const user = await this.prisma.user.update({
-      where: { id },
-      data: { deletedAt: new Date() },
-      select: PUBLIC_FIELDS,
+    const user = await this.prisma.$transaction(async (tx) => {
+      await this.assertNotLastPlatformAdmin(tx, existing);
+      await endSessions(tx, id);
+      await cancelInvitesFrom(tx, id);
+      return tx.user.update({
+        where: { id },
+        data: { deletedAt: new Date() },
+        select: PUBLIC_FIELDS,
+      });
     });
     await this.audit.record('user.deleted', { userId: id });
     return user;
@@ -217,17 +245,18 @@ export class UsersService {
 
   async restore(id: string) {
     await this.get(id);
-    return this.prisma.user.update({
-      where: { id },
-      data: { deletedAt: null },
-      select: PUBLIC_FIELDS,
+    return this.prisma.$transaction(async (tx) => {
+      // Again here, for accounts removed before removal ended sessions.
+      await endSessions(tx, id);
+      return tx.user.update({ where: { id }, data: { deletedAt: null }, select: PUBLIC_FIELDS });
     });
   }
 
   /**
    * Hard delete (erasure). Requires prior soft-delete, same safety pattern as
-   * tenant purge. Audit rows survive but are unlinked from the user id, so
-   * the trail keeps its shape without pointing at an erased person.
+   * tenant purge. Audit rows survive but are unlinked from the user id and
+   * lose the person's addresses, so the trail keeps its shape without
+   * pointing at an erased person.
    */
   async purge(id: string) {
     const user = await this.prisma.user.findUnique({ where: { id } });
@@ -235,16 +264,57 @@ export class UsersService {
     if (!user.deletedAt) {
       throw new ConflictException('Purge requires the user to be soft-deleted first');
     }
-    await this.prisma.$transaction([
-      this.prisma.auditEvent.updateMany({ where: { userId: id }, data: { userId: null } }),
-      this.prisma.user.delete({ where: { id } }),
-    ]);
+    await this.prisma.$transaction(async (tx) => {
+      await this.eraseAddresses(tx, user);
+      await tx.auditEvent.updateMany({ where: { userId: id }, data: { userId: null } });
+      await tx.invite.deleteMany({ where: { tenantId: user.tenantId ?? '', email: user.email } });
+      await tx.user.delete({ where: { id } });
+    });
     await this.audit.record('user.purged', { tenantId: user.tenantId ?? undefined });
     return { ok: true };
   }
 
-  async setRoles(id: string, roleIds: string[]) {
+  /**
+   * Blank this person's addresses, current and former, in the audit detail of
+   * their own workspace. The same address elsewhere is another account.
+   */
+  private async eraseAddresses(
+    tx: Prisma.TransactionClient,
+    user: { id: string; tenantId: string | null; email: string },
+  ) {
+    const addresses = new Set([user.email]);
+    const changes = await tx.auditEvent.findMany({
+      where: { userId: user.id, action: 'user.email_changed' },
+      select: { detail: true },
+    });
+    for (const { detail } of changes) {
+      const { from, to } = (detail ?? {}) as { from?: unknown; to?: unknown };
+      for (const value of [from, to]) if (typeof value === 'string') addresses.add(value);
+    }
+    const rows = await tx.auditEvent.findMany({
+      where: {
+        tenantId: user.tenantId,
+        OR: [...addresses].flatMap((address) =>
+          ADDRESS_KEYS.map((key) => ({ detail: { path: [key], equals: address } })),
+        ),
+      },
+      select: { id: true, detail: true },
+    });
+    for (const row of rows) {
+      const detail = { ...(row.detail as Prisma.JsonObject) };
+      for (const key of ADDRESS_KEYS) {
+        const value = detail[key];
+        if (typeof value === 'string' && addresses.has(value)) detail[key] = '[erased]';
+      }
+      await tx.auditEvent.update({ where: { id: row.id }, data: { detail } });
+    }
+  }
+
+  async setRoles(id: string, roles: string[]) {
     await this.get(id);
+    const roleIds = [...new Set(roles)];
+    const known = await this.prisma.role.count({ where: { id: { in: roleIds } } });
+    if (known !== roleIds.length) throw new NotFoundException('Role not found');
     await this.prisma.$transaction([
       this.prisma.userRole.deleteMany({ where: { userId: id } }),
       this.prisma.userRole.createMany({ data: roleIds.map((roleId) => ({ userId: id, roleId })) }),

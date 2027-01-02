@@ -34,7 +34,11 @@ function makePrisma() {
       deleteMany: jest.fn().mockResolvedValue({}),
       createMany: jest.fn().mockResolvedValue({}),
     },
-    $transaction: jest.fn().mockResolvedValue([]),
+    refreshToken: { updateMany: jest.fn().mockResolvedValue({ count: 1 }) },
+    invite: { deleteMany: jest.fn().mockResolvedValue({ count: 1 }) },
+    $transaction: jest.fn(async function (this: unknown, arg: unknown): Promise<unknown> {
+      return typeof arg === 'function' ? arg(this) : [];
+    }),
   };
 }
 
@@ -130,6 +134,24 @@ describe('TenantService', () => {
       expect.objectContaining({ data: { deletedAt: expect.any(Date) } }),
     );
     expect(audit.record).toHaveBeenCalledWith('tenant.member_deactivated', expect.anything());
+  });
+
+  it('ends sessions and withdraws open invites with the account, and ends sessions on restore', async () => {
+    const prisma = makePrisma();
+    await makeSvc(prisma).deactivate('t1', 'admin', 'u2');
+    expect(prisma.refreshToken.updateMany).toHaveBeenCalledTimes(1);
+    expect(prisma.invite.deleteMany).toHaveBeenCalledWith({
+      where: { invitedById: 'u2', acceptedAt: null },
+    });
+    await makeSvc(prisma).restore('t1', 'admin', 'u2');
+    expect(prisma.refreshToken.updateMany).toHaveBeenCalledTimes(2);
+  });
+
+  it('withdraws open invites when a member stops being an admin', async () => {
+    const prisma = makePrisma();
+    prisma.user.findFirst.mockResolvedValue({ ...member, isTenantAdmin: true });
+    await makeSvc(prisma).update('t1', 'admin', 'u2', { isTenantAdmin: false });
+    expect(prisma.invite.deleteMany).toHaveBeenCalled();
   });
 
   it('rejects roles of apps not enabled for the tenant', async () => {

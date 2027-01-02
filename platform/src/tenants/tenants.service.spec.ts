@@ -24,8 +24,12 @@ function makePrisma(overrides: Record<string, unknown> = {}) {
     smtpConfig: { deleteMany: jest.fn().mockResolvedValue({ count: 1 }) },
     appTenant: { deleteMany: jest.fn().mockResolvedValue({ count: 1 }) },
     invite: { deleteMany: jest.fn().mockResolvedValue({ count: 0 }) },
-    user: { deleteMany: jest.fn().mockResolvedValue({ count: 2 }) },
-    tenant: { delete: jest.fn().mockResolvedValue({}) },
+    user: { deleteMany: jest.fn().mockResolvedValue({ count: 2 }), count: jest.fn().mockResolvedValue(0) },
+    tenant: {
+      delete: jest.fn().mockResolvedValue({}),
+      update: jest.fn().mockResolvedValue({ id: 't1' }),
+    },
+    $executeRaw: jest.fn().mockResolvedValue(1),
   };
   return {
     tx,
@@ -127,7 +131,7 @@ describe('TenantsService app access', () => {
     // Opt-out apps (autoEnroll=false) are excluded at the query, so access to
     // them exists only when granted specifically.
     expect(prisma.app.findMany).toHaveBeenCalledWith({
-      where: { autoEnroll: true },
+      where: { autoEnroll: true, deletedAt: null },
       select: { id: true },
     });
     expect(prisma.appTenant.createMany).toHaveBeenCalledWith({
@@ -214,13 +218,28 @@ describe('TenantsService lifecycle', () => {
     ['activate', { status: 'ACTIVE' }, 'tenant.activated'],
   ] as const)('%s stamps the row and audits it', async (method, data, event) => {
     const prisma: any = makePrisma();
-    prisma.tenant.update = jest.fn().mockResolvedValue(tenantRow);
+    prisma.tenant.update = prisma.tx.tenant.update.mockResolvedValue(tenantRow);
     await (makeSvc(prisma) as any)[method]('t1');
     expect(prisma.tenant.update).toHaveBeenCalledWith(
       expect.objectContaining({ where: { id: 't1' }, data: expect.objectContaining(data) }),
     );
     expect(audit.record).toHaveBeenCalledWith(event, expect.objectContaining({ tenantId: 't1' }));
   });
+
+  it.each(['remove', 'suspend'] as const)(
+    '%s is refused when it would shut in the last platform admin who can sign in',
+    async (method) => {
+      const prisma = makePrisma();
+      // One admin lives here; the second count is the admins anywhere else.
+      prisma.tx.user.count.mockResolvedValueOnce(1).mockResolvedValueOnce(0);
+      await expect(makeSvc(prisma)[method]('t1')).rejects.toBeInstanceOf(ConflictException);
+      expect(prisma.tx.tenant.update).not.toHaveBeenCalled();
+
+      prisma.tx.user.count.mockResolvedValueOnce(1).mockResolvedValueOnce(1);
+      await makeSvc(prisma)[method]('t1');
+      expect(prisma.tx.tenant.update).toHaveBeenCalledTimes(1);
+    },
+  );
 });
 
 // ── The access matrix, from the tenant's side ───────────────────────────────

@@ -9,7 +9,7 @@
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-const h = vi.hoisted(() => ({ ctor: vi.fn() }));
+const h = vi.hoisted(() => ({ ctor: vi.fn(), headers: new Headers() }));
 
 vi.mock("server-only", () => ({}));
 vi.mock("@evoplatform/sdk-node", () => ({
@@ -20,6 +20,7 @@ vi.mock("@evoplatform/sdk-node", () => ({
   },
 }));
 vi.mock("@/lib/prisma", () => ({ prisma: {} }));
+vi.mock("next/headers", () => ({ headers: async () => h.headers }));
 
 const ENV = ["PLATFORM_URL", "EVO_CLIENT_ID", "EVO_CLIENT_SECRET", "PLATFORM_DEFAULT_WORKSPACE"] as const;
 const saved: Record<string, string | undefined> = {};
@@ -53,6 +54,19 @@ describe("isPlatformMode", () => {
   });
 });
 
+describe("the visitor's address", () => {
+  it("is the entry our own proxy appended, never one the visitor sent", async () => {
+    process.env.PLATFORM_URL = "https://platform.test";
+    const m = await load();
+    m.getPlatform();
+    const { visitorIp } = h.ctor.mock.calls[0]![0] as { visitorIp: () => Promise<string | undefined> };
+    h.headers = new Headers({ "x-forwarded-for": "1.1.1.1, 203.0.113.7" });
+    expect(await visitorIp()).toBe("203.0.113.7");
+    h.headers = new Headers();
+    expect(await visitorIp()).toBeUndefined();
+  });
+});
+
 describe("getPlatform", () => {
   it("refuses with a clear message when there is no platform to talk to", async () => {
     const m = await load();
@@ -74,6 +88,7 @@ describe("getPlatform", () => {
     expect(a).toBe(b);
     expect(h.ctor).toHaveBeenCalledTimes(1);
     expect(h.ctor).toHaveBeenCalledWith({
+      visitorIp: expect.any(Function),
       platformUrl: "https://platform.test",
       clientId: "app_x",
       clientSecret: "shh",

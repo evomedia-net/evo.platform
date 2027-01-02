@@ -16,6 +16,7 @@ can wrap this later without changing the wire.
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from typing import Any
 from urllib.parse import quote
 
@@ -40,13 +41,23 @@ class EvoPlatform:
         jwks_min_refresh_seconds: float | None = None,
         timeout_seconds: float = DEFAULT_TIMEOUT_SECONDS,
         transport: httpx.BaseTransport | None = None,
+        visitor_ip: Callable[[], str | None] | None = None,
     ) -> None:
+        """``visitor_ip`` answers the address of the visitor being served, for
+        the platform's rate limit and audit log. Without it the platform sees
+        only this app's server, and every visitor shares one sign-in budget.
+        Called once per ``/auth/*`` request, and sent only when both client
+        credentials are set, because the platform believes it only beside
+        them. Return the address your own proxy recorded, not one the visitor
+        can write, or None when unknown.
+        """
         if not platform_url:
             raise ConfigError("EvoPlatform requires a platform_url")
         self._base = platform_url.rstrip("/")
         self._client_id = client_id
         self._client_secret = client_secret
         self._issuer = issuer
+        self._visitor_ip = visitor_ip
         self._http = httpx.Client(timeout=timeout_seconds, transport=transport)
         self._jwks = JwksCache(
             f"{self._base}/.well-known/jwks.json",
@@ -173,9 +184,17 @@ class EvoPlatform:
             ),
         )
 
-    def reset_password(self, token: str, password: str) -> dict[str, Any]:
-        """Resets the password and revokes every session of that user."""
-        return self._post("/auth/reset", {"token": token, "password": password})
+    def reset_password(
+        self, token: str, password: str, *, keep_passkeys: bool | None = None
+    ) -> dict[str, Any]:
+        """Resets the password, ends every session of that user, and removes
+        their passkeys unless ``keep_passkeys`` is true."""
+        return self._post(
+            "/auth/reset",
+            _drop_none(
+                {"token": token, "password": password, "keepPasskeys": keep_passkeys}
+            ),
+        )
 
     # ---- passkeys (WebAuthn) ----
 
@@ -435,9 +454,22 @@ class EvoPlatform:
     ) -> Any:
         return self._request("POST", path, body, headers or {})
 
+    def _visitor_headers(self, path: str) -> dict[str, str]:
+        """See ``visitor_ip``. Never a reason for a call to fail."""
+        if not (self._visitor_ip and self._client_id and self._client_secret):
+            return {}
+        if not path.startswith("/auth/"):
+            return {}
+        try:
+            ip = self._visitor_ip()
+        except Exception:  # noqa: BLE001 - the app's own code, whatever it raises
+            return {}
+        return {**self._client_headers(), "x-visitor-ip": ip} if ip else {}
+
     def _request(
         self, method: str, path: str, body: Any, headers: dict[str, str]
     ) -> Any:
+        headers = {**self._visitor_headers(path), **headers}
         try:
             res = self._http.request(
                 method,

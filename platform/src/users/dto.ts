@@ -73,6 +73,11 @@ export class UpdateUserDto extends ProfileFields {
   @IsStrongPassword()
   password?: string;
 
+  /** With a new password, passkeys are removed unless this is true. */
+  @IsOptional()
+  @IsBoolean()
+  keepPasskeys?: boolean;
+
   @IsOptional()
   @IsBoolean()
   isPlatformAdmin?: boolean;

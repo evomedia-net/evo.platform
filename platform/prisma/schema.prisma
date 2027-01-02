@@ -92,6 +92,8 @@ model User {
   // NULL = mailbox not yet proven; login is refused until it is. Admin-created
   // users are stamped at creation (credentials were handed over directly).
   emailVerifiedAt DateTime?
+  // Access tokens issued before this moment are refused (core/sessions.ts).
+  sessionsEndedAt DateTime?
   createdAt       DateTime  @default(now())
   updatedAt       DateTime  @updatedAt
   deletedAt       DateTime?
@@ -121,6 +123,16 @@ model PasskeyCredential {
 
   @@index([userId])
   @@map("passkey_credentials")
+}
+
+/// A passkey challenge that has been answered, kept until the challenge itself
+/// would have expired, so one answer signs in once.
+model PasskeyChallengeUse {
+  challengeHash String   @id
+  expiresAt     DateTime
+
+  @@index([expiresAt])
+  @@map("passkey_challenge_uses")
 }
 
 model App {

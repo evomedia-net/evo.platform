@@ -28,6 +28,11 @@ Setup
         client_secret=os.environ["EVO_CLIENT_SECRET"], # server-side only
     )
 
+Pass visitor_ip, a function that answers the address of the visitor being served
+as your own proxy recorded it. The platform limits sign-in attempts by address, and
+without this it sees only your server, so one visitor can use up the budget for all
+of them.
+
 Verifying requests
 ------------------
     claims = platform.verify_token(bearer_token)

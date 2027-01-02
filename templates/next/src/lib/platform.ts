@@ -11,11 +11,23 @@
  * fully standalone (local credentials, local SMTP, works offline).
  */
 import "server-only";
+import { headers } from "next/headers";
 import { EvoPlatform, type LoginResult, type MemberStanding } from "@evoplatform/sdk-node";
 import { prisma } from "@/lib/prisma";
 
 export function isPlatformMode(): boolean {
   return Boolean(process.env.PLATFORM_URL);
+}
+
+/**
+ * The visitor's address, as the proxy in front of this app recorded it: the
+ * last entry of X-Forwarded-For. Earlier entries are whatever the visitor
+ * sent. The platform limits sign-in attempts by it; without it, every visitor
+ * of this app would share one budget.
+ */
+async function visitorIp(): Promise<string | undefined> {
+  const chain = (await headers()).get("x-forwarded-for");
+  return chain?.split(",").pop()?.trim() || undefined;
 }
 
 let client: EvoPlatform | null | undefined;
@@ -27,6 +39,7 @@ export function getPlatform(): EvoPlatform {
           platformUrl: process.env.PLATFORM_URL,
           clientId: process.env.EVO_CLIENT_ID,
           clientSecret: process.env.EVO_CLIENT_SECRET,
+          visitorIp,
         })
       : null;
   }

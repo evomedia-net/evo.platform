@@ -3,6 +3,7 @@
 // Licensed under the MIT License. See LICENSE.
 
 import {
+  IsBoolean,
   IsEmail,
   IsInt,
   IsOptional,
@@ -106,6 +107,11 @@ export class ResetDto {
   @IsString()
   @IsStrongPassword()
   password!: string;
+
+  /** Passkeys are removed with the old password unless this is true. */
+  @IsOptional()
+  @IsBoolean()
+  keepPasskeys?: boolean;
 }
 
 export class SignupDto {

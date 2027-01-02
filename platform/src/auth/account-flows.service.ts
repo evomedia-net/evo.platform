@@ -14,6 +14,7 @@ import { EmailService } from '../email/email.service';
 import { config } from '../config';
 import { EmailTemplateService } from '../email/email-template.service';
 import { resolveProduct } from './product';
+import { endSessions } from '../core/sessions';
 
 const VERIFY_TTL_SEC = 24 * 3600;
 const RESET_TTL_SEC = 30 * 60;
@@ -120,7 +121,7 @@ export class AccountFlowsService {
     if (!user || user.emailVerifiedAt) return ok;
     if (!sendAllowed('verify', user.email, ip)) return ok;
 
-    const token = this.keys.sign({ purpose: 'email_verify', sub: user.id }, VERIFY_TTL_SEC);
+    const token = this.keys.sign({ purpose: 'email_verify', sub: user.id, email: user.email }, VERIFY_TTL_SEC);
     const link = `${config.publicBaseUrl}/auth/verify?token=${encodeURIComponent(token)}`;
     await this.email.send({
       tenantId: user.tenantId ?? undefined,
@@ -148,6 +149,9 @@ export class AccountFlowsService {
     }
     const user = await this.prisma.user.findUnique({ where: { id: claims.sub } });
     if (!user || user.deletedAt) throw new BadRequestException('Invalid or expired link');
+    // The link proves the mailbox it was sent to. If the address has changed
+    // since, it proves nothing about the new one.
+    if (claims.email !== user.email) throw new BadRequestException('Invalid or expired link');
     if (!user.emailVerifiedAt) {
       await this.prisma.user.update({
         where: { id: user.id },
@@ -163,10 +167,11 @@ export class AccountFlowsService {
 
   // ---- password reset ----
 
-  /** Per-user token secret; changes with every password change. */
-  private resetSecret(user: { id: string; passwordHash: string }): string {
+  /** Per-user token secret; changes with every password or email change, so a
+   *  link sent to an address the account has left stops working. */
+  private resetSecret(user: { id: string; passwordHash: string; email: string }): string {
     return createHmac('sha256', config.secretKey)
-      .update(`reset:${user.id}:${user.passwordHash}`)
+      .update(`reset:${user.id}:${user.passwordHash}:${user.email}`)
       .digest('hex');
   }
 
@@ -287,7 +292,13 @@ export class AccountFlowsService {
     return resolveProduct(this.prisma, clientId);
   }
 
-  async resetPassword(token: string, password: string) {
+  /**
+   * A reset means the old credentials may be compromised, so every session
+   * ends. A passkey is a credential too: whoever held the account could have
+   * added one, and it would go on signing in after the password changed. They
+   * are removed unless the person says to keep them.
+   */
+  async resetPassword(token: string, password: string, keepPasskeys = false) {
     const decoded = jwt.decode(token);
     if (
       !decoded ||
@@ -306,24 +317,23 @@ export class AccountFlowsService {
     }
 
     const passwordHash = await bcrypt.hash(password, 10);
-    await this.prisma.$transaction([
-      this.prisma.user.update({
+    const passkeys = await this.prisma.$transaction(async (tx) => {
+      await tx.user.update({
         where: { id: user.id },
         data: {
           passwordHash,
           // Clicking an emailed link proves mailbox control.
           emailVerifiedAt: user.emailVerifiedAt ?? new Date(),
         },
-      }),
-      // A reset means the old credentials may be compromised: end every session.
-      this.prisma.refreshToken.updateMany({
-        where: { userId: user.id, revokedAt: null },
-        data: { revokedAt: new Date() },
-      }),
-    ]);
+      });
+      await endSessions(tx, user.id);
+      if (keepPasskeys) return 0;
+      return (await tx.passkeyCredential.deleteMany({ where: { userId: user.id } })).count;
+    });
     await this.audit.record('auth.password_reset', {
       tenantId: user.tenantId ?? undefined,
       userId: user.id,
+      detail: { passkeysRemoved: passkeys },
     });
     return { ok: true };
   }

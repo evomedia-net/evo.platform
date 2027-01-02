@@ -3,7 +3,7 @@
 // Licensed under the MIT License. See LICENSE.
 
 import { ForbiddenException, Injectable, UnauthorizedException } from '@nestjs/common';
-import { Prisma, Tenant } from '@prisma/client';
+import { AppTenant, Prisma, Tenant } from '@prisma/client';
 import bcrypt from 'bcryptjs';
 import { randomBytes } from 'crypto';
 import { PrismaService } from '../core/prisma.service';
@@ -161,11 +161,15 @@ export class AuthService {
       tenant ?? null,
       stored.appClientId ?? undefined,
     );
-    // Rotate: revoke the used token, issue a fresh pair
-    await this.prisma.refreshToken.update({
-      where: { id: stored.id },
+    // Rotate: revoke the used token, issue a fresh pair. Conditional, and the
+    // count is the answer: two requests can both have read this token as live
+    // above, and only the one whose update lands may have a new pair. Reuse
+    // detection rests on there being one live token per chain.
+    const { count } = await this.prisma.refreshToken.updateMany({
+      where: { id: stored.id, revokedAt: null },
       data: { revokedAt: new Date() },
     });
+    if (count === 0) throw new UnauthorizedException('Invalid refresh token');
     return this.issueTokens(user, tenant ?? null, stored.appClientId ?? undefined, billingOnly);
   }
 
@@ -174,17 +178,22 @@ export class AuthService {
    * not hold a session at all; answers `true` when the session must be
    * billing-only: the workspace has lapsed and the person is one of its
    * admins, the only people who can pay (#371).
+   *
+   * The workspace's own lapse is raised last. It opens a door, so anything
+   * that keeps this app shut (never enabled, suspended) has to be found first.
    */
   private async admissionFor(
-    user: { isTenantAdmin: boolean },
+    user: { isTenantAdmin: boolean; isPlatformAdmin: boolean },
     tenant: Tenant | null,
     clientId: string | undefined,
   ): Promise<boolean> {
     try {
-      this.assertTenantUsable(tenant);
-      await this.assertAppEnabled(tenant, clientId);
+      await this.assertOpen(tenant, clientId);
       return false;
     } catch (err) {
+      // The console is not something a workspace pays for: a platform admin
+      // whose row lives in a lapsed workspace still runs the platform.
+      if (err instanceof WorkspaceLapsedException && user.isPlatformAdmin && !clientId) return false;
       if (err instanceof WorkspaceLapsedException && user.isTenantAdmin) return true;
       throw err;
     }
@@ -257,8 +266,7 @@ export class AuthService {
     if (!tenant) return inactive;
     let lapsed = false;
     try {
-      this.assertTenantUsable(tenant);
-      await this.assertAppEnabled(tenant, app.clientId);
+      await this.assertOpen(tenant, app.clientId);
     } catch (err) {
       if (err instanceof WorkspaceLapsedException) lapsed = true;
       else if (err instanceof ForbiddenException) return inactive;
@@ -281,12 +289,14 @@ export class AuthService {
     };
   }
 
-  /**
-   * App-enablement gate: a session scoped to an app (clientId) requires an
-   * enabled AppTenant row for the user's tenant. Platform-level logins (no
-   * tenant) and tenant logins without an app scope are not gated here —
-   * those are governed by the tenant checks above.
-   */
+  /** Every gate between a workspace and a session, in the order that matters:
+   *  what shuts the door for everyone, then what only payment reopens. */
+  private async assertOpen(tenant: Tenant | null, clientId?: string): Promise<void> {
+    this.assertTenantUsable(tenant);
+    await this.assertAppEnabled(tenant, clientId);
+    this.assertTenantNotLapsed(tenant);
+  }
+
   /**
    * Whether a tenant may hold a session at all.
    *
@@ -296,21 +306,52 @@ export class AuthService {
    */
   private assertTenantUsable(tenant: Tenant | null): void {
     if (!tenant) return;
-    // PAST_DUE keeps working until the billing grace window closes.
-    const graceExpired =
-      tenant.status === 'PAST_DUE' && tenant.graceUntil != null && tenant.graceUntil < new Date();
     if (tenant.deletedAt || tenant.status === 'SUSPENDED') {
       throw new ForbiddenException('Tenant is suspended');
     }
-    if (graceExpired) {
+  }
+
+  private assertTenantNotLapsed(tenant: Tenant | null): void {
+    // PAST_DUE keeps working until the billing grace window closes.
+    if (
+      tenant?.status === 'PAST_DUE' &&
+      tenant.graceUntil != null &&
+      tenant.graceUntil < new Date()
+    ) {
       throw new WorkspaceLapsedException(
         'Payment is overdue for this workspace. A workspace admin can sign in to update billing.',
       );
     }
   }
 
+  /**
+   * App-enablement gate: a session scoped to an app (clientId) requires an
+   * enabled AppTenant row for the user's tenant. Platform-level logins (no
+   * tenant) have nothing to check.
+   *
+   * A workspace login that names no app reaches the member-management API, so
+   * it answers for the workspace as a whole: lapsed when every app it has is
+   * shut and payment would reopen at least one.
+   */
   private async assertAppEnabled(tenant: Tenant | null, clientId?: string) {
-    if (!tenant || !clientId) return;
+    if (!tenant) return;
+    if (!clientId) {
+      const rows = await this.prisma.appTenant.findMany({
+        where: { tenantId: tenant.id, app: { deletedAt: null } },
+      });
+      let lapsed: WorkspaceLapsedException | undefined;
+      for (const row of rows) {
+        try {
+          this.assertEnablementOpen(row);
+          return;
+        } catch (err) {
+          if (err instanceof WorkspaceLapsedException) lapsed = err;
+          else if (!(err instanceof ForbiddenException)) throw err;
+        }
+      }
+      if (lapsed) throw lapsed;
+      return;
+    }
     // A soft-deleted app is not enabled for anyone. findFirst because deletedAt
     // is not part of a unique index; a null result falls through to the same
     // "not enabled" branch an unknown clientId already took.
@@ -321,6 +362,10 @@ export class AuthService {
         })
       : null;
     if (!enablement) throw new ForbiddenException('App is not enabled for this workspace');
+    this.assertEnablementOpen(enablement);
+  }
+
+  private assertEnablementOpen(enablement: AppTenant): void {
     const now = new Date();
     if (enablement.status === 'SUSPENDED') {
       throw new ForbiddenException('App access is suspended for this workspace');

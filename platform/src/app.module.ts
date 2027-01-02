@@ -4,10 +4,11 @@
 
 import { Module } from '@nestjs/common';
 import { APP_GUARD } from '@nestjs/core';
-import { ThrottlerGuard, ThrottlerModule } from '@nestjs/throttler';
+import { ThrottlerModule } from '@nestjs/throttler';
 import { config } from './config';
 import { AdminUiModule } from './admin-ui/admin-ui.module';
 import { CoreModule } from './core/core.module';
+import { VisitorThrottlerGuard } from './core/visitor-throttler.guard';
 import { AuthModule } from './auth/auth.module';
 import { PasskeysModule } from './passkeys/passkeys.module';
 import { TenantsModule } from './tenants/tenants.module';
@@ -22,7 +23,8 @@ import { VersionModule } from './version/version.module';
 
 @Module({
   imports: [
-    // Per-IP rate limiting, enforced globally via APP_GUARD. The public auth
+    // Per-visitor rate limiting, enforced globally via APP_GUARD: the caller's
+    // IP, or the visitor an authenticated app names. The public auth
     // surface tightens this with class-level @Throttle overrides; the Stripe
     // webhook and JWKS opt out with @SkipThrottle.
     ThrottlerModule.forRoot([{ ttl: 60_000, limit: config.rateLimit.defaultPerMin }]),
@@ -40,6 +42,6 @@ import { VersionModule } from './version/version.module';
     RevenueModule,
     VersionModule,
   ],
-  providers: [{ provide: APP_GUARD, useClass: ThrottlerGuard }],
+  providers: [{ provide: APP_GUARD, useClass: VisitorThrottlerGuard }],
 })
 export class AppModule {}

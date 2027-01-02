@@ -11,10 +11,10 @@ import {
   type AuthenticationResponseJSON,
   type RegistrationResponseJSON,
 } from '@simplewebauthn/server';
-import { PasskeyCredential, User } from '@prisma/client';
-import { createHmac } from 'crypto';
+import { PasskeyCredential, Prisma, User } from '@prisma/client';
+import { createHmac, randomUUID } from 'crypto';
 import { PrismaService } from '../core/prisma.service';
-import { decryptSecret, encryptSecret } from '../core/crypto.util';
+import { decryptSecret, encryptSecret, sha256 } from '../core/crypto.util';
 import { KeysService } from '../core/keys.service';
 import { AuditService } from '../audit/audit.service';
 import { config } from '../config';
@@ -30,7 +30,8 @@ import { RpContext } from './rp';
  * Ceremonies are stateless: the challenge travels in a short-lived
  * single-purpose JWT ("challenge token") signed with the platform key. The
  * JwtAuthGuard rejects any token carrying a `purpose` claim, so challenge
- * tokens can never pass as access tokens.
+ * tokens can never pass as access tokens. The one thing stored is that a
+ * challenge has been answered, so a captured answer cannot be sent again.
  */
 @Injectable()
 export class PasskeysService {
@@ -73,10 +74,7 @@ export class PasskeysService {
     try {
       uid = decryptSecret(claims.uid);
     } catch {
-      // Not decryptable means not minted by us — including the decoy token an
-      // unknown account gets, whose uid is deliberately undecryptable so it
-      // fails here rather than at a database lookup that would take a
-      // measurably different amount of time.
+      // Not decryptable means not minted by us.
       throw new UnauthorizedException('Passkey ceremony expired — try again');
     }
     return { ...claims, uid } as {
@@ -85,6 +83,28 @@ export class PasskeysService {
       rp_id: string;
       origin: string;
     };
+  }
+
+  /**
+   * Spend a challenge. Called once the answer has been verified; the insert is
+   * the check, so of two identical answers at the same moment one is refused.
+   * An authenticator's signature counter would catch a replay too, but synced
+   * passkeys report zero every time.
+   */
+  private async spendChallenge(challenge: string) {
+    try {
+      await this.prisma.passkeyChallengeUse.create({
+        data: {
+          challengeHash: sha256(challenge),
+          expiresAt: new Date(Date.now() + config.webauthn.challengeTtlSec * 1000),
+        },
+      });
+    } catch (err) {
+      if (err instanceof Prisma.PrismaClientKnownRequestError && err.code === 'P2002') {
+        throw new UnauthorizedException('Passkey ceremony expired — try again');
+      }
+      throw err;
+    }
   }
 
   // ---- registration ----
@@ -146,6 +166,8 @@ export class PasskeysService {
       throw new BadRequestException('Passkey registration could not be verified');
     }
 
+    await this.spendChallenge(ticket.challenge);
+
     const info = verified.registrationInfo;
     const row = await this.prisma.passkeyCredential.create({
       data: {
@@ -177,9 +199,10 @@ export class PasskeysService {
    */
   async loginOptions(tenantSlug: string | undefined, email: string, rp: RpContext) {
     const user = await this.findLoginUser(tenantSlug, email);
-    const creds = user
-      ? await this.prisma.passkeyCredential.findMany({ where: { userId: user.id } })
-      : [];
+    // Looked up for an unknown account too, so both answers cost one query.
+    const creds = await this.prisma.passkeyCredential.findMany({
+      where: { userId: user?.id ?? randomUUID() },
+    });
 
     // No `options: null` for an unknown account. That answer proved the
     // address exists in this workspace AND has a passkey, to anyone who cared
@@ -194,21 +217,11 @@ export class PasskeysService {
       });
       return {
         options,
-        // Deliberately not a real ticket: `decoy:` is not ciphertext, so
-        // readChallengeToken fails to decrypt and rejects it the same way an
-        // expired ceremony is rejected. The browser will fail first anyway —
-        // no authenticator holds these credential ids — which is exactly what
-        // a real account with the wrong authenticator looks like.
-        challengeToken: this.keys.sign(
-          {
-            purpose: 'webauthn_auth',
-            uid: `decoy:${options.challenge}`,
-            challenge: options.challenge,
-            rp_id: rp.rpId,
-            origin: rp.origin,
-          },
-          config.webauthn.challengeTtlSec,
-        ),
+        // A ticket for nobody: the uid is a random id, encrypted like a real
+        // one, so the token reads exactly as a real account's does. Answering
+        // it fails where a real account with the wrong authenticator fails: no such
+        // credential for that user.
+        challengeToken: this.challengeToken('webauthn_auth', randomUUID(), options.challenge, rp),
       };
     }
 
@@ -261,6 +274,7 @@ export class PasskeysService {
       throw new UnauthorizedException('Passkey sign-in could not be verified');
     }
 
+    await this.spendChallenge(ticket.challenge);
     await this.prisma.passkeyCredential.update({
       where: { id: row.id },
       data: { signCount: verified.authenticationInfo.newCounter, lastUsedAt: new Date() },
@@ -349,6 +363,10 @@ function strToTransports(raw: string | null): string[] | undefined {
   return parts.length ? parts : undefined;
 }
 
+/** What the common authenticators report: a platform or synced passkey, a
+ *  passkey on this device, a security key. */
+const DECOY_TRANSPORTS = [['hybrid', 'internal'], ['internal'], ['nfc', 'usb']];
+
 /**
  * Credential ids for an account that does not exist, or has no passkey.
  *
@@ -362,7 +380,8 @@ function strToTransports(raw: string | null): string[] | undefined {
  * the same pair the real lookup uses — so one address is one answer forever.
  *
  * The count varies 1..3 by the same digest, because a fixed count would itself
- * be a tell once anyone noticed real accounts rarely have exactly two.
+ * be a tell once anyone noticed real accounts rarely have exactly two. Each
+ * carries transports for the same reason: real credentials report them.
  */
 function decoyCredentials(
   tenantSlug: string | undefined,
@@ -379,5 +398,6 @@ function decoyCredentials(
       .update(String(i))
       .digest('base64url')
       .slice(0, 43),
+    transports: DECOY_TRANSPORTS[seed[i + 1] % DECOY_TRANSPORTS.length],
   }));
 }

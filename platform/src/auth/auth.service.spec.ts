@@ -43,7 +43,7 @@ describe('AuthService.login', () => {
     user: { findFirst: jest.Mock; findMany: jest.Mock };
     refreshToken: { create: jest.Mock };
     app: { findFirst: jest.Mock };
-    appTenant: { findUnique: jest.Mock };
+    appTenant: { findUnique: jest.Mock; findMany: jest.Mock };
   };
   let svc: AuthService;
 
@@ -55,7 +55,10 @@ describe('AuthService.login', () => {
       user: { findFirst: jest.fn().mockResolvedValue(user), findMany: jest.fn().mockResolvedValue([]) },
       refreshToken: { create: jest.fn().mockResolvedValue({}) },
       app: { findFirst: jest.fn().mockResolvedValue({ id: 'a1', clientId: 'app_demo' }) },
-      appTenant: { findUnique: jest.fn().mockResolvedValue(enabledAccess) },
+      appTenant: {
+        findUnique: jest.fn().mockResolvedValue(enabledAccess),
+        findMany: jest.fn().mockResolvedValue([enabledAccess]),
+      },
     };
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     svc = new AuthService(prisma as any, keys, audit as any);
@@ -324,6 +327,52 @@ describe('AuthService.login', () => {
     expect(result.accessToken).toBeTruthy();
     expect(prisma.appTenant.findUnique).not.toHaveBeenCalled();
   });
+
+  describe('a workspace login that names no app', () => {
+    const over = { ...enabledAccess, status: 'TRIAL', trialEndsAt: new Date(Date.now() - 1000) };
+    const suspended = { ...enabledAccess, status: 'SUSPENDED' };
+    const signIn = async (as: Record<string, unknown>, rows: unknown[]) => {
+      prisma.user.findFirst.mockResolvedValue({ ...user, ...as });
+      prisma.appTenant.findMany.mockResolvedValue(rows);
+      const out = await svc.login({ tenantSlug: 'acme', email: user.email, password: 'correct-password' });
+      return keys.verify<Record<string, unknown>>(out.accessToken).billing_only === true;
+    };
+
+    it('is billing-only for an admin when every app has lapsed', async () => {
+      expect(await signIn({ isTenantAdmin: true }, [over, suspended])).toBe(true);
+      await expect(signIn({}, [over])).rejects.toBeInstanceOf(WorkspaceLapsedException);
+    });
+
+    it('is a full one while any app is open, or when payment would reopen none', async () => {
+      expect(await signIn({ isTenantAdmin: true }, [over, enabledAccess])).toBe(false);
+      expect(await signIn({ isTenantAdmin: true }, [suspended])).toBe(false);
+      expect(await signIn({ isTenantAdmin: true }, [])).toBe(false);
+    });
+
+    it('never shuts a platform admin out of the console', async () => {
+      expect(await signIn({ isPlatformAdmin: true }, [over])).toBe(false);
+    });
+  });
+
+  it('a lapsed workspace does not open an app that is suspended or was never enabled', async () => {
+    prisma.tenant.findFirst.mockResolvedValue({
+      ...tenant,
+      status: 'PAST_DUE',
+      graceUntil: new Date(Date.now() - 1000),
+    });
+    prisma.user.findFirst.mockResolvedValue({ ...user, isTenantAdmin: true });
+    for (const row of [null, { ...enabledAccess, status: 'SUSPENDED' }]) {
+      prisma.appTenant.findUnique.mockResolvedValue(row);
+      const attempt = svc.login({
+        tenantSlug: 'acme',
+        email: user.email,
+        password: 'correct-password',
+        clientId: 'app_demo',
+      });
+      await expect(attempt).rejects.toBeInstanceOf(ForbiddenException);
+      await expect(attempt).rejects.not.toBeInstanceOf(WorkspaceLapsedException);
+    }
+  });
 });
 
 describe('AuthService.refresh tenant gate', () => {
@@ -360,7 +409,10 @@ describe('AuthService.refresh tenant gate', () => {
         create: jest.fn().mockResolvedValue({}),
       },
       app: { findFirst: jest.fn().mockResolvedValue(null) },
-      appTenant: { findUnique: jest.fn().mockResolvedValue(null) },
+      appTenant: {
+        findUnique: jest.fn().mockResolvedValue(null),
+        findMany: jest.fn().mockResolvedValue([]),
+      },
     };
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     return { svc: new AuthService(prisma as any, keys, audit as any), prisma };
@@ -569,7 +621,7 @@ describe('AuthService.refresh reuse detection', () => {
   const audit = { record: jest.fn().mockResolvedValue(undefined) };
   const active = { id: 't1', status: 'ACTIVE', graceUntil: null, deletedAt: null };
 
-  const makeSvc = (revokedAt: Date) => {
+  const makeSvc = (revokedAt: Date | null) => {
     const prisma = {
       refreshToken: {
         findUnique: jest.fn().mockResolvedValue({
@@ -594,8 +646,8 @@ describe('AuthService.refresh reuse detection', () => {
         updateMany: jest.fn().mockResolvedValue({ count: 3 }),
         create: jest.fn(),
       },
-      app: { findFirst: jest.fn() },
-      appTenant: { findUnique: jest.fn() },
+      app: { findFirst: jest.fn().mockResolvedValue({ id: 'a1' }) },
+      appTenant: { findUnique: jest.fn().mockResolvedValue({ status: 'ACTIVE' }) },
     };
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     return { svc: new AuthService(prisma as any, keys, audit as any), prisma };
@@ -621,6 +673,14 @@ describe('AuthService.refresh reuse detection', () => {
       expect.objectContaining({ userId: 'u1', tenantId: 't1', appClientId: 'app_demo' }),
     );
     expect(prisma.refreshToken.create).not.toHaveBeenCalled();
+  });
+
+  it('gives a new pair to only one of two requests that both saw the token live', async () => {
+    const { svc, prisma } = makeSvc(null);
+    prisma.refreshToken.updateMany.mockResolvedValueOnce({ count: 1 }).mockResolvedValueOnce({ count: 0 });
+    const results = await Promise.allSettled([svc.refresh('raw'), svc.refresh('raw')]);
+    expect(results.map((r) => r.status).sort()).toEqual(['fulfilled', 'rejected']);
+    expect(prisma.refreshToken.create).toHaveBeenCalledTimes(1);
   });
 
   it('refuses a replay inside the grace window without ending the family (two tabs racing)', async () => {
