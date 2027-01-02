@@ -4,14 +4,16 @@
 
 import {
   BadRequestException,
+  ConflictException,
   ForbiddenException,
   Injectable,
   NotFoundException,
   Optional,
   ServiceUnavailableException,
 } from '@nestjs/common';
+import { createHash } from 'crypto';
 import Stripe from 'stripe';
-import { AppTenant, AppTenantStatus } from '@prisma/client';
+import { AppTenant, Prisma } from '@prisma/client';
 import { PrismaService } from '../core/prisma.service';
 import { AuditService } from '../audit/audit.service';
 import { config } from '../config';
@@ -96,10 +98,17 @@ export interface CallingApp {
  * subscriptions in Stripe, don't fight the webhook):
  *   active/trialing            → ACTIVE
  *   past_due                   → PAST_DUE (+ grace window if not already set)
- *   canceled/unpaid/paused/... → SUSPENDED
- * invoice.paid only lifts PAST_DUE → ACTIVE; it never revives a row an admin
- * suspended manually. Paying for an app that was never enabled creates the
+ *   canceled/unpaid/paused     → PAST_DUE with the window already closed, so
+ *                                an admin can still sign in to pay
+ *   incomplete(_expired)       → no change: nothing was ever bought
+ * SUSPENDED is never written here; it is an operator's decision. invoice.*
+ * events never lift it. Paying for an app that was never enabled creates the
  * row — a completed checkout IS enablement.
+ *
+ * Stripe does not deliver events in order, so an event only says WHICH
+ * subscription to look at. What it says is read from Stripe at that moment,
+ * under a lock on the pair, which makes the result independent of the order
+ * and of redelivery.
  */
 @Injectable()
 export class BillingService {
@@ -258,14 +267,17 @@ export class BillingService {
    * round-trip — so apps can call it per page load to render trial countdowns
    * and past-due banners, and it answers even when Stripe is unconfigured.
    *
-   * `enabled` mirrors AuthService.assertAppEnabled — keep the two in lockstep,
-   * or the banner will disagree with the door.
+   * `enabled` mirrors AuthService.assertTenantUsable and assertAppEnabled —
+   * keep them in lockstep, or the banner will disagree with the door.
    */
   async entitlement(tenantId: string, app: CallingApp) {
-    const access = await this.prisma.appTenant.findUnique({
-      where: { tenantId_appId: { tenantId, appId: app.id } },
-    });
-    if (!access) {
+    const [access, tenant] = await Promise.all([
+      this.prisma.appTenant.findUnique({
+        where: { tenantId_appId: { tenantId, appId: app.id } },
+      }),
+      this.prisma.tenant.findUnique({ where: { id: tenantId } }),
+    ]);
+    if (!access || !tenant) {
       // No relationship. Answered softly (not 403/404) so an app can render
       // "not enabled" without treating the platform's answer as an error.
       return {
@@ -282,7 +294,13 @@ export class BillingService {
       access.status === 'TRIAL' && access.trialEndsAt != null && access.trialEndsAt < now;
     const graceExpired =
       access.status === 'PAST_DUE' && access.graceUntil != null && access.graceUntil < now;
-    const enabled = access.status !== 'SUSPENDED' && !trialExpired && !graceExpired;
+    // The workspace's own standing closes the door before the app's does.
+    const tenantClosed =
+      tenant.deletedAt != null ||
+      tenant.status === 'SUSPENDED' ||
+      (tenant.status === 'PAST_DUE' && tenant.graceUntil != null && tenant.graceUntil < now);
+    const enabled =
+      !tenantClosed && access.status !== 'SUSPENDED' && !trialExpired && !graceExpired;
     // The one deadline that currently threatens access, as a countdown.
     const deadline =
       access.status === 'TRIAL'
@@ -308,15 +326,21 @@ export class BillingService {
     if (!tenant || tenant.deletedAt) throw new NotFoundException('Tenant not found');
     if (tenant.stripeCustomerId) return tenant.stripeCustomerId;
 
-    const customer = await this.requireStripe().customers.create({
-      name: tenant.name,
-      metadata: { tenantId: tenant.id, slug: tenant.slug },
-    });
-    await this.prisma.tenant.update({
-      where: { id: tenant.id },
+    // Two requests can arrive here together. The key makes Stripe answer both
+    // with the same customer, and the first to store it wins. The details are
+    // part of the key because Stripe refuses a key reused with other details.
+    const details = createHash('sha256').update(`${tenant.name}\n${tenant.slug}`).digest('hex');
+    const customer = await this.requireStripe().customers.create(
+      { name: tenant.name, metadata: { tenantId: tenant.id, slug: tenant.slug } },
+      { idempotencyKey: `tenant-customer-${tenant.id}-${details.slice(0, 16)}` },
+    );
+    const { count } = await this.prisma.tenant.updateMany({
+      where: { id: tenant.id, stripeCustomerId: null },
       data: { stripeCustomerId: customer.id },
     });
-    return customer.id;
+    if (count > 0) return customer.id;
+    const stored = await this.prisma.tenant.findUnique({ where: { id: tenant.id } });
+    return stored?.stripeCustomerId ?? customer.id;
   }
 
   /**
@@ -351,39 +375,70 @@ export class BillingService {
   }
 
   private async resolvePrice(dto: CheckoutDto, app: CallingApp) {
-    const prices = await this.prisma.appPrice.findMany({ where: { appId: app.id } });
-    if (!prices.length) {
+    const registered = await this.prisma.appPrice.findMany({ where: { appId: app.id } });
+    if (!registered.length) {
       throw new BadRequestException('This app has no Stripe prices configured');
     }
+    // What a customer can buy now: this mode's prices that are still offered.
+    // During a go-live the same tier is registered in both modes. The rest are
+    // kept only to say why one of them was refused.
+    const mode = config.stripe.mode;
+    const offered = registered.filter(
+      (p) => p.sellable !== false && (mode === 'unset' || p.livemode === (mode === 'live')),
+    );
+    const refuse = (price: (typeof registered)[number]): never => {
+      this.assertPriceMode(price);
+      throw new BadRequestException(`Price "${price.stripePriceId}" is no longer offered`);
+    };
     if (dto.priceId) {
-      const match = prices.find((p) => p.stripePriceId === dto.priceId);
+      const match = registered.find((p) => p.stripePriceId === dto.priceId);
       if (!match) {
         throw new BadRequestException("priceId is not one of this app's registered prices");
       }
-      this.assertPriceMode(match);
-      return match;
+      return offered.includes(match) ? match : refuse(match);
     }
     if (dto.tier) {
       const interval = dto.interval ?? 'month';
       const count = dto.intervalCount ?? 1;
-      const match = prices.find(
-        (p) => p.tier === dto.tier && p.interval === interval && p.intervalCount === count,
-      );
-      if (!match) {
+      const wanted = (p: (typeof registered)[number]) =>
+        p.tier === dto.tier && p.interval === interval && p.intervalCount === count;
+      const match = offered.find(wanted);
+      if (match) return match;
+      const other = registered.find(wanted);
+      if (!other) {
         throw new BadRequestException(
           `This app has no "${dto.tier}" price billed every ${count} ${interval}`,
         );
       }
-      this.assertPriceMode(match);
-      return match;
+      return refuse(other);
     }
     // One price and no selector is unambiguous; more than one is a real
     // choice, and guessing it would silently bill someone the wrong amount.
-    if (prices.length > 1) {
+    if (offered.length > 1) {
       throw new BadRequestException('Specify tier (or priceId): this app sells more than one price');
     }
-    this.assertPriceMode(prices[0]);
-    return prices[0];
+    return offered[0] ?? refuse(registered[0]);
+  }
+
+  /**
+   * A second subscription to the same app would bill the workspace twice, and
+   * a subscription bought over a lasting purchase would bill it for nothing.
+   * Switching plan or replacing a card belongs in the portal. Stripe is asked
+   * rather than the row, which an operator may have edited.
+   */
+  private async assertCanBuy(access: AppTenant, price: { tier: string; interval: string }) {
+    if (access.purchasedAt) {
+      if (price.interval === ONCE && price.tier !== access.plan) return;
+      throw new ConflictException('This workspace has already bought this app outright');
+    }
+    if (price.interval === ONCE || !access.stripeSubscriptionId) return;
+    const current = await this.currentSubscription(access.stripeSubscriptionId);
+    if (current && ['active', 'trialing', 'past_due'].includes(current.status)) {
+      throw new ConflictException(
+        'This workspace already has a subscription to this app. Use the billing portal to ' +
+          'change the plan or the payment method.',
+      );
+    }
   }
 
   /** Checkout for the CALLING app's subscription: the price comes from the app
@@ -392,9 +447,14 @@ export class BillingService {
   async checkout(dto: CheckoutDto, app: CallingApp) {
     const price = await this.resolvePrice(dto, app);
     const priceId = price.stripePriceId;
-    await this.requireRelationship(dto.tenantId, app);
+    const access = await this.requireRelationship(dto.tenantId, app);
     this.assertRedirectAllowed(dto.successUrl, app);
     this.assertRedirectAllowed(dto.cancelUrl, app);
+    await this.assertCanBuy(access, price);
+    // One trial per workspace and app, whether it came from signup or from an
+    // earlier subscription.
+    const trialDays =
+      access.trialEndsAt || access.stripeSubscriptionId ? 0 : (price.trialDays ?? 0);
     const customer = await this.ensureCustomer(dto.tenantId);
     const metadata = {
       tenantId: dto.tenantId,
@@ -418,7 +478,7 @@ export class BillingService {
         : {
             subscription_data: {
               metadata,
-              ...(price.trialDays > 0 ? { trial_period_days: price.trialDays } : {}),
+              ...(trialDays > 0 ? { trial_period_days: trialDays } : {}),
             },
           }),
     });
@@ -513,10 +573,11 @@ export class BillingService {
       case 'customer.subscription.deleted':
         return this.syncSubscription(event.data.object as Stripe.Subscription);
       case 'invoice.paid':
-        return this.onInvoicePaid(event.data.object as Stripe.Invoice);
       case 'invoice.payment_failed':
-        return this.onPaymentFailed(event.data.object as Stripe.Invoice);
+        return this.onInvoice(event.type, event.data.object as Stripe.Invoice);
+      // A bank debit completes the checkout first and is paid days later.
       case 'checkout.session.completed':
+      case 'checkout.session.async_payment_succeeded':
         return this.onCheckoutCompleted(event.data.object as Stripe.Checkout.Session);
       default:
         return { handled: false };
@@ -580,93 +641,168 @@ export class BillingService {
     return { handled: false };
   }
 
-  private async syncSubscription(sub: Stripe.Subscription) {
-    // Prefer the metadata stamped at checkout; fall back to the stored sub id.
-    const meta = (sub.metadata ?? {}) as { tenantId?: string; appId?: string };
-    let access =
-      meta.tenantId && meta.appId
-        ? await this.prisma.appTenant.findUnique({
-            where: { tenantId_appId: { tenantId: meta.tenantId, appId: meta.appId } },
-          })
-        : await this.accessBySubscriptionId(sub.id);
-
-    let status: AppTenantStatus;
-    let graceUntil: Date | null;
-    if (sub.status === 'active' || sub.status === 'trialing') {
-      status = 'ACTIVE';
-      graceUntil = null;
-    } else if (sub.status === 'past_due') {
-      status = 'PAST_DUE';
-      graceUntil = access?.graceUntil ?? this.graceDeadline();
-    } else {
-      status = 'SUSPENDED';
-      graceUntil = null;
+  /** The subscription as Stripe has it now, or null when Stripe does not know
+   *  it. Any other failure is thrown, so that Stripe delivers the event again. */
+  private async currentSubscription(id: string): Promise<Stripe.Subscription | null> {
+    try {
+      return await this.requireStripe().subscriptions.retrieve(id);
+    } catch (err) {
+      if ((err as { code?: string }).code === 'resource_missing') return null;
+      throw err;
     }
+  }
 
-    const tier = await this.tierOf(sub);
+  /** Run `fn` with this (tenant, app) pair locked against every other billing
+   *  event, so that reading Stripe and writing the row are one step. */
+  private locked<T>(
+    pair: { tenantId: string; appId: string },
+    fn: (db: Prisma.TransactionClient) => Promise<T>,
+  ): Promise<T> {
+    const key = `billing:${pair.tenantId}:${pair.appId}`;
+    return this.prisma.$transaction(
+      async (db) => {
+        await db.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${key}, 0))`;
+        return fn(db);
+      },
+      { maxWait: 10_000, timeout: 30_000 },
+    );
+  }
 
-    if (!access) {
-      // A subscription for a pair with no row yet: paying IS enablement —
-      // but only if the metadata names a real tenant + app.
-      if (!meta.tenantId || !meta.appId) return { handled: false };
-      try {
-        access = await this.prisma.appTenant.create({
-          data: {
-            tenantId: meta.tenantId,
-            appId: meta.appId,
-            status,
-            graceUntil,
-            stripeSubscriptionId: sub.id,
-            ...(tier ? { plan: tier } : {}),
-          },
-        });
-      } catch (e) {
-        if ((e as { code?: string })?.code !== 'P2003') throw e;
-        return this.acknowledgeOrphan(sub.id, meta, sub.status);
+  /**
+   * What a subscription's current state does to the pair's row, or null for
+   * nothing. Only the subscription that owns the row can take access away; a
+   * different one can only take over, by being paid for.
+   */
+  private async nextAccess(
+    sub: Stripe.Subscription,
+    access: AppTenant | null,
+    via: 'subscription' | 'invoice',
+  ) {
+    // Bought outright: no subscription has a say any more.
+    if (access?.purchasedAt) return null;
+    const owner = access?.stripeSubscriptionId ?? null;
+    const suspended = access?.status === 'SUSPENDED';
+
+    if (sub.status === 'active' || sub.status === 'trialing') {
+      if (suspended && via === 'invoice') return null;
+      if (owner && owner !== sub.id) {
+        const other = await this.currentSubscription(owner);
+        const live = other?.status === 'active' || other?.status === 'trialing';
+        if (live && (other?.created ?? 0) >= (sub.created ?? 0)) return null;
       }
-    } else {
-      // A row already owned by a DIFFERENT subscription ignores terminal
-      // events from the old one (upgrade flows replace subscriptions).
-      if (
-        access.stripeSubscriptionId &&
-        access.stripeSubscriptionId !== sub.id &&
-        status === 'SUSPENDED'
-      ) {
-        return { handled: true };
-      }
-      access = await this.prisma.appTenant.update({
-        where: { tenantId_appId: { tenantId: access.tenantId, appId: access.appId } },
-        data: {
-          status,
-          graceUntil,
-          stripeSubscriptionId: sub.id,
-          trialEndsAt: null,
-          // Only when the price resolves: an unknown price means the tier is
-          // unknown, and blanking a known plan would be worse than keeping it.
-          ...(tier ? { plan: tier } : {}),
+      return {
+        status: 'ACTIVE' as const,
+        graceUntil: null,
+        trialEndsAt: null,
+        stripeSubscriptionId: sub.id,
+      };
+    }
+    if (sub.status === 'incomplete' || sub.status === 'incomplete_expired') return null;
+    if (access && (owner !== sub.id || suspended)) return null;
+
+    const running = access?.status === 'PAST_DUE' ? access.graceUntil : null;
+    if (sub.status === 'past_due') {
+      return {
+        status: 'PAST_DUE' as const,
+        graceUntil: running ?? this.graceDeadline(),
+        trialEndsAt: null,
+        stripeSubscriptionId: sub.id,
+      };
+    }
+    if (!access) return null;
+    // Ended. Closed from now, but lapsed rather than suspended: an admin can
+    // sign in to subscribe again.
+    const now = new Date();
+    return {
+      status: 'PAST_DUE' as const,
+      graceUntil: running && running < now ? running : now,
+      trialEndsAt: null,
+      stripeSubscriptionId: sub.id,
+    };
+  }
+
+  /** Bring one pair's row into line with one subscription. */
+  private async applySubscription(
+    id: string,
+    pair: { tenantId: string; appId: string },
+    via: 'subscription' | 'invoice',
+  ) {
+    return this.locked(pair, async (db) => {
+      const sub = await this.currentSubscription(id);
+      if (!sub) return { sub, before: null, access: null };
+      const where = { tenantId_appId: { tenantId: pair.tenantId, appId: pair.appId } };
+      const before = await db.appTenant.findUnique({ where });
+      const next = await this.nextAccess(sub, before, via);
+      if (!next) return { sub, before, access: null };
+      // Only when the price resolves: an unknown price means the tier is
+      // unknown, and blanking a known plan would be worse than keeping it.
+      const tier = await this.tierOf(sub);
+      const data = { ...next, ...(tier ? { plan: tier } : {}) };
+      const access = before
+        ? await db.appTenant.update({ where, data })
+        : await db.appTenant.create({ data: { ...pair, ...data } });
+      return { sub, before, access };
+    });
+  }
+
+  private async syncSubscription(event: Stripe.Subscription) {
+    // Prefer the metadata stamped at checkout; fall back to the stored sub id.
+    const meta = (event.metadata ?? {}) as { tenantId?: string; appId?: string };
+    const pair =
+      meta.tenantId && meta.appId
+        ? { tenantId: meta.tenantId, appId: meta.appId }
+        : await this.accessBySubscriptionId(event.id);
+    if (!pair) return { handled: false };
+
+    let result: Awaited<ReturnType<BillingService['applySubscription']>>;
+    try {
+      result = await this.applySubscription(
+        event.id,
+        { tenantId: pair.tenantId, appId: pair.appId },
+        'subscription',
+      );
+    } catch (e) {
+      if ((e as { code?: string })?.code !== 'P2003') throw e;
+      return this.acknowledgeOrphan(event.id, meta, event.status);
+    }
+    // Signed by Stripe but unknown to this key: the other mode, or another account.
+    if (!result.sub) return this.acknowledgeOrphan(event.id, meta, 'not_found');
+    const { sub, before, access } = result;
+    if (access) {
+      const replaced = before?.stripeSubscriptionId;
+      await this.audit.record('billing.subscription_synced', {
+        tenantId: access.tenantId,
+        detail: {
+          appId: access.appId,
+          stripeStatus: sub.status,
+          status: access.status,
+          plan: access.plan,
+          ...(replaced && replaced !== sub.id ? { replaced } : {}),
         },
       });
     }
-
-    await this.audit.record('billing.subscription_synced', {
-      tenantId: access.tenantId,
-      detail: { appId: access.appId, stripeStatus: sub.status, status, plan: access.plan },
-    });
     return { handled: true };
   }
 
-  private async onInvoicePaid(invoice: Stripe.Invoice) {
-    const access = await this.accessBySubscriptionId(this.invoiceSubscriptionId(invoice));
-    if (!access) return { handled: false };
-    // Only lift billing-driven PAST_DUE; never revive a manual suspension.
-    if (access.status === 'PAST_DUE') {
-      await this.prisma.appTenant.update({
-        where: { tenantId_appId: { tenantId: access.tenantId, appId: access.appId } },
-        data: { status: 'ACTIVE', graceUntil: null },
-      });
+  /** An invoice says a payment landed or failed. Whether that changes access is
+   *  the subscription's state to say, and only for the one that owns the row. */
+  private async onInvoice(type: string, invoice: Stripe.Invoice) {
+    const owned = await this.accessBySubscriptionId(this.invoiceSubscriptionId(invoice));
+    if (!owned?.stripeSubscriptionId) return { handled: false };
+    const { before, access } = await this.applySubscription(
+      owned.stripeSubscriptionId,
+      { tenantId: owned.tenantId, appId: owned.appId },
+      'invoice',
+    );
+    if (access?.status === 'ACTIVE' && before?.status === 'PAST_DUE') {
       await this.audit.record('billing.payment_recovered', {
         tenantId: access.tenantId,
         detail: { appId: access.appId },
+      });
+    } else if (access?.status === 'PAST_DUE' && type === 'invoice.payment_failed') {
+      await this.audit.record('billing.payment_failed', {
+        tenantId: access.tenantId,
+        detail: { appId: access.appId, graceDays: config.stripe.graceDays },
       });
     }
     return { handled: true };
@@ -676,17 +812,22 @@ export class BillingService {
    * A completed one-time purchase. Subscription checkouts are ignored here —
    * customer.subscription.created already handled those, and acting twice
    * would race it. A perpetual purchase has no renewal to watch, so the row is
-   * simply ACTIVE with no subscription id, grace or trial hanging off it.
+   * simply ACTIVE with no subscription id, grace or trial hanging off it, and
+   * `purchasedAt` keeps an older subscription's events from touching it.
    */
   private async onCheckoutCompleted(session: Stripe.Checkout.Session) {
-    if (session.mode !== 'payment' || session.payment_status !== 'paid') {
+    if (session.mode !== 'payment' || session.payment_status === 'unpaid') {
       return { handled: false };
     }
     const meta = (session.metadata ?? {}) as { tenantId?: string; appId?: string; tier?: string };
     if (!meta.tenantId || !meta.appId) return { handled: false };
 
     try {
-      await this.upsertPurchase({ tenantId: meta.tenantId, appId: meta.appId, tier: meta.tier });
+      const recorded = await this.recordPurchase(
+        { tenantId: meta.tenantId, appId: meta.appId, tier: meta.tier },
+        new Date((session.created ?? Math.floor(Date.now() / 1000)) * 1000),
+      );
+      if (!recorded) return { handled: true };
     } catch (e) {
       // Same absorption as syncSubscription: an unknown tenant/app must not
       // become a 500 that Stripe retries for days.
@@ -700,39 +841,28 @@ export class BillingService {
     return { handled: true };
   }
 
-  private async upsertPurchase(meta: { tenantId: string; appId: string; tier?: string }) {
-    await this.prisma.appTenant.upsert({
-      where: { tenantId_appId: { tenantId: meta.tenantId, appId: meta.appId } },
-      create: {
-        tenantId: meta.tenantId,
-        appId: meta.appId,
-        status: 'ACTIVE',
+  /** False when this purchase, or a later one, is already on the row: the same
+   *  event delivered twice must not undo what an operator did in between. */
+  private recordPurchase(
+    meta: { tenantId: string; appId: string; tier?: string },
+    purchasedAt: Date,
+  ): Promise<boolean> {
+    return this.locked(meta, async (db) => {
+      const where = { tenantId_appId: { tenantId: meta.tenantId, appId: meta.appId } };
+      const before = await db.appTenant.findUnique({ where });
+      if (before?.purchasedAt && before.purchasedAt >= purchasedAt) return false;
+      const bought = {
+        status: 'ACTIVE' as const,
+        purchasedAt,
         ...(meta.tier ? { plan: meta.tier } : {}),
-      },
-      update: {
-        status: 'ACTIVE',
-        graceUntil: null,
-        trialEndsAt: null,
-        ...(meta.tier ? { plan: meta.tier } : {}),
-      },
+      };
+      await db.appTenant.upsert({
+        where,
+        create: { tenantId: meta.tenantId, appId: meta.appId, ...bought },
+        update: { ...bought, graceUntil: null, trialEndsAt: null, stripeSubscriptionId: null },
+      });
+      return true;
     });
-  }
-
-  private async onPaymentFailed(invoice: Stripe.Invoice) {
-    const access = await this.accessBySubscriptionId(this.invoiceSubscriptionId(invoice));
-    if (!access) return { handled: false };
-    await this.prisma.appTenant.update({
-      where: { tenantId_appId: { tenantId: access.tenantId, appId: access.appId } },
-      data: {
-        status: 'PAST_DUE',
-        graceUntil: access.graceUntil ?? this.graceDeadline(),
-      },
-    });
-    await this.audit.record('billing.payment_failed', {
-      tenantId: access.tenantId,
-      detail: { appId: access.appId, graceDays: config.stripe.graceDays },
-    });
-    return { handled: true };
   }
 
   private graceDeadline(): Date {

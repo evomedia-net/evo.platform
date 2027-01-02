@@ -29,8 +29,17 @@ those two in step through webhooks.
 | --- | --- | --- |
 | `TRIAL` | Paying nothing yet, deadline in `trialEndsAt` | Until that moment |
 | `ACTIVE` | Subscription in good standing | Yes |
-| `PAST_DUE` | A renewal failed; `graceUntil` is the cutoff | Until that moment |
-| `SUSPENDED` | Cancelled, unpaid past grace, or suspended by an admin | No |
+| `PAST_DUE` | A renewal failed, or the subscription ended; `graceUntil` is the cutoff | Until that moment |
+| `SUSPENDED` | Suspended by an operator. Billing never sets this | No |
+
+A subscription that ends (cancelled, unpaid after the last retry, paused) sets
+`PAST_DUE` with `graceUntil` at that moment, so access closes at once but an
+admin can still sign in to subscribe again.
+
+`purchasedAt` is set when the app was bought outright with a one-time price.
+From then on no subscription event changes the row, and an older subscription
+that ends does not take the purchase away. Cancel that subscription in Stripe
+or the customer keeps paying for it.
 
 ### A lapsed workspace can still pay
 
@@ -57,6 +66,12 @@ by emailing support, because every billing page needs a signed-in session
 Stripe's own states map in one direction only — **cancel a subscription in
 Stripe, never by editing a row here**, or the next webhook puts it back.
 
+Stripe does not deliver events in order. An event only tells the platform which
+subscription to look at; the state is then read from Stripe, so the key needs
+read access to subscriptions. A subscription that the workspace has replaced
+changes nothing, and neither does a checkout whose first payment never went
+through.
+
 `invoice.paid` lifts `PAST_DUE` back to `ACTIVE`. It deliberately does **not**
 revive a row an admin suspended by hand: a late payment should not undo a
 deliberate decision.
@@ -82,6 +97,10 @@ From that, each app renders:
   `GET /billing/prices`, an **Upgrade** button (checkout) and a **Manage
   billing** button (Stripe's portal — switch plan or term, payment method,
   billing details, invoices, cancel). See [The billing portal](#the-billing-portal).
+
+Checkout answers `409` when the workspace already has a live subscription to
+the app, or has bought it outright: a second one would bill it twice. Send that
+customer to **Manage billing** to change plan or card.
 
 Both endpoints sit behind `ClientGuard`, and both are scoped to the calling
 app's own tenants: an app can only transact for a workspace it already has a
@@ -188,7 +207,8 @@ A trial can come from either end, and you want exactly one:
 - `AppPrice.trialDays` adds `trial_period_days` to the Stripe subscription at
   checkout.
 
-Setting both means a customer trials twice.
+A workspace gets one trial per app. Once it has had the signup trial or an
+earlier subscription, checkout leaves `trialDays` out.
 
 ---
 
@@ -207,7 +227,8 @@ not, what is missing" — including prices stranded in the mode you just left.
 1. **Rehearse in test mode, at the real prices.** Test prices set to `$0`
    prove nothing about money. Use a Stripe **test clock**: checkout →
    `ACTIVE`; fail a renewal → `PAST_DUE` with a grace window; pay → `ACTIVE`;
-   cancel → `SUSPENDED` and the login refused.
+   cancel → `PAST_DUE` with the window closed, members refused and an admin let
+   in to billing only.
 2. **Create the live Products and Prices** in Stripe. New objects, new ids —
    nothing copies across from test mode. Run `stripe_catalogue.py` against the
    same catalogue file you rehearsed with, so the live amounts cannot differ
@@ -216,12 +237,16 @@ not, what is missing" — including prices stranded in the mode you just left.
    `https://<your-platform-host>/billing/webhook`, subscribed to exactly:
    `customer.subscription.created`, `customer.subscription.updated`,
    `customer.subscription.deleted`, `invoice.paid`,
-   `invoice.payment_failed`. Copy its signing secret — it is **per endpoint**,
+   `invoice.payment_failed`, `checkout.session.completed` and
+   `checkout.session.async_payment_succeeded`. The last two are what grant a
+   one-time purchase; the second is for bank debits, which are paid days after
+   the checkout. Copy its signing secret — it is **per endpoint**,
    so going live is a two-key change, not one.
 4. **Put the live key and the live webhook secret in the server environment**
    and recreate the container. Never paste a key into a repository, an issue,
    or a chat window.
-5. **Register the live prices** on each app in the console, and remove the
+5. **Register the live prices** on each app in the console, under the same tier
+   names (the test ones can stay meanwhile), and remove the
    test rows once checkout is proven. Until they are removed, readiness
    reports them as stranded — harmless, because the catalogue only ever offers
    prices from the running mode.
@@ -252,8 +277,9 @@ Settings that matter alongside the keys:
 3. If grace runs out, the login is refused with a message that says why, and
    their data is untouched and waiting.
 
-To give someone longer, extend `graceUntil` in the console. To write off a
-subscription, cancel it **in Stripe** and let the webhook suspend the row.
+To give someone longer, change the **grace until** date beside the workspace
+under the app's *Tenant access* in the console. To write off a subscription,
+cancel it **in Stripe** and let the webhook close the row.
 
 `GET /revenue/health` reports whether Stripe is reachable and classifies an
 outage, so "the customer's card failed" and "Stripe is down" are not the same
@@ -269,5 +295,7 @@ alert.
 | A pricing table shows the wrong amount, or `$0.00` | Row registered before the key arrived — **Refresh** it |
 | A pricing table is empty | No prices registered **in the running mode** |
 | Checkout succeeds, access never granted | Webhook secret wrong, or the endpoint not subscribed to the subscription events |
-| A workspace was suspended unexpectedly | Read the audit trail; `invoice.payment_failed` past grace, or an admin action |
+| A workspace was suspended unexpectedly | Read the audit trail; suspension is always an operator's action |
+| A workspace lost access but is not suspended | Its trial or grace window closed, or its subscription ended. Read the audit trail |
+| A one-time purchase was paid and never granted access | The endpoint is not subscribed to the two `checkout.session` events |
 | A price vanished from the catalogue | Archived in Stripe. **Refresh** reports it; existing subscriptions keep billing |

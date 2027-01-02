@@ -44,7 +44,9 @@ const baseAccess = {
 };
 
 function makePrisma(access: Record<string, unknown> | null = { ...baseAccess }, prices = PRICES) {
-  return {
+  const prisma = {
+    $executeRaw: jest.fn().mockResolvedValue(0),
+    $transaction: jest.fn(),
     appPrice: {
       findMany: jest.fn().mockResolvedValue(prices),
       findUnique: jest.fn(async ({ where }: { where: { stripePriceId: string } }) =>
@@ -53,17 +55,31 @@ function makePrisma(access: Record<string, unknown> | null = { ...baseAccess }, 
     },
     tenant: {
       findUnique: jest.fn().mockResolvedValue(baseTenant),
-      update: jest.fn().mockResolvedValue(baseTenant),
+      updateMany: jest.fn().mockResolvedValue({ count: 1 }),
     },
     appTenant: {
       findUnique: jest.fn().mockResolvedValue(access),
       findFirst: jest.fn().mockResolvedValue(access),
       create: jest.fn().mockResolvedValue({ ...baseAccess }),
-      update: jest.fn().mockResolvedValue({ ...baseAccess }),
+      update: jest.fn(async (args: any) => ({ ...baseAccess, ...args.data })), // eslint-disable-line @typescript-eslint/no-explicit-any
       upsert: jest.fn().mockResolvedValue({ ...baseAccess }),
     },
   };
+  prisma.$transaction.mockImplementation((fn: (db: unknown) => unknown) => fn(prisma));
+  return prisma;
 }
+
+/** Stripe holding these subscriptions right now, whatever an event claims. */
+const stripeWith = (...subs: { id: string; [k: string]: unknown }[]) => ({
+  subscriptions: {
+    retrieve: jest.fn(async (id: string) => {
+      const found = subs.find((s) => s.id === id);
+      if (!found) throw Object.assign(new Error('No such subscription'), { code: 'resource_missing' });
+      return found;
+    }),
+  },
+});
+const PAIR = { tenantId: 't1', appId: 'a1' };
 
 const audit = { record: jest.fn().mockResolvedValue(undefined) };
 const app = { id: 'a1', clientId: 'app_demo', callbackUrls: ['https://app.test/cb'] };
@@ -109,22 +125,31 @@ describe('webhook signature verification', () => {
 });
 
 describe('per-app event handling', () => {
-  it('payment_failed marks the APP pair PAST_DUE with a ~7 day grace window', async () => {
-    const prisma = makePrisma();
-    await makeSvc(prisma).handleEvent(
-      asEvent('invoice.payment_failed', { subscription: 'sub_1' }),
-    );
-    const call = prisma.appTenant.update.mock.calls[0][0];
-    expect(call.where).toEqual({ tenantId_appId: { tenantId: 't1', appId: 'a1' } });
-    expect(call.data.status).toBe('PAST_DUE');
-    const days = (call.data.graceUntil.getTime() - Date.now()) / 86_400_000;
-    expect(days).toBeGreaterThan(6.9);
-    expect(days).toBeLessThan(7.1);
+  const DAY = 86_400_000;
+  type Row = Record<string, unknown> | null;
+  /** Deliver one event about sub_1 while Stripe holds `subs`. */
+  async function deliver(type: string, row: Row, ...subs: { id: string; [k: string]: unknown }[]) {
+    const prisma = makePrisma(row);
+    const object = type.startsWith('invoice.')
+      ? { subscription: 'sub_1' }
+      : { id: 'sub_1', status: 'active', metadata: PAIR };
+    const out = await makeSvc(prisma, stripeWith(...subs)).handleEvent(asEvent(type, object));
+    const write = prisma.appTenant.update.mock.calls[0]?.[0] ?? prisma.appTenant.create.mock.calls[0]?.[0];
+    return { out, prisma, data: write?.data };
+  }
+  const daysAway = (d: Date) => (d.getTime() - Date.now()) / DAY;
+
+  it('a failed renewal marks the APP pair PAST_DUE with a ~7 day grace window', async () => {
+    const { prisma, data } = await deliver('invoice.payment_failed', { ...baseAccess }, { id: 'sub_1', status: 'past_due' });
+    expect(prisma.appTenant.update.mock.calls[0][0].where).toEqual({ tenantId_appId: PAIR });
+    expect(data.status).toBe('PAST_DUE');
+    expect(daysAway(data.graceUntil)).toBeCloseTo(7, 1);
+    expect(audit.record).toHaveBeenCalledWith('billing.payment_failed', expect.anything());
   });
 
   it('resolves the subscription id from the newer invoice.parent shape too', async () => {
     const prisma = makePrisma();
-    await makeSvc(prisma).handleEvent(
+    await makeSvc(prisma, stripeWith({ id: 'sub_1', status: 'past_due' })).handleEvent(
       asEvent('invoice.payment_failed', {
         parent: { subscription_details: { subscription: 'sub_1' } },
       }),
@@ -133,118 +158,152 @@ describe('per-app event handling', () => {
   });
 
   it('a repeat payment failure keeps the original grace deadline', async () => {
-    const existing = new Date('2026-07-25T00:00:00Z');
-    const prisma = makePrisma({ ...baseAccess, status: 'PAST_DUE', graceUntil: existing });
-    await makeSvc(prisma).handleEvent(
-      asEvent('invoice.payment_failed', { subscription: 'sub_1' }),
+    const graceUntil = new Date('2026-07-25T00:00:00Z');
+    const { data } = await deliver(
+      'invoice.payment_failed',
+      { ...baseAccess, status: 'PAST_DUE', graceUntil },
+      { id: 'sub_1', status: 'past_due' },
     );
-    expect(prisma.appTenant.update.mock.calls[0][0].data.graceUntil).toBe(existing);
+    expect(data.graceUntil).toBe(graceUntil);
   });
 
-  it('invoice.paid lifts PAST_DUE back to ACTIVE for that app only', async () => {
-    const prisma = makePrisma({ ...baseAccess, status: 'PAST_DUE', graceUntil: new Date() });
-    await makeSvc(prisma).handleEvent(asEvent('invoice.paid', { subscription: 'sub_1' }));
-    expect(prisma.appTenant.update.mock.calls[0][0].data).toEqual({
-      status: 'ACTIVE',
-      graceUntil: null,
-    });
+  it('a deadline left on a row in good standing is not reused', async () => {
+    const { data } = await deliver(
+      'invoice.payment_failed',
+      { ...baseAccess, graceUntil: new Date(0) },
+      { id: 'sub_1', status: 'past_due' },
+    );
+    expect(daysAway(data.graceUntil)).toBeCloseTo(7, 1);
   });
 
-  it('invoice.paid never revives a manually suspended app pair', async () => {
-    const prisma = makePrisma({ ...baseAccess, status: 'SUSPENDED' });
-    const out = await makeSvc(prisma).handleEvent(
-      asEvent('invoice.paid', { subscription: 'sub_1' }),
+  it('invoice.paid lifts PAST_DUE back to ACTIVE', async () => {
+    const { data } = await deliver(
+      'invoice.paid',
+      { ...baseAccess, status: 'PAST_DUE', graceUntil: new Date() },
+      { id: 'sub_1', status: 'active' },
     );
+    expect(data).toMatchObject({ status: 'ACTIVE', graceUntil: null });
+    expect(audit.record).toHaveBeenCalledWith('billing.payment_recovered', expect.anything());
+  });
+
+  it.each([
+    ['invoice.paid', 'active'],
+    ['invoice.payment_failed', 'past_due'],
+    ['customer.subscription.updated', 'past_due'],
+    ['customer.subscription.deleted', 'canceled'],
+  ])('%s leaves a suspended pair suspended', async (type, status) => {
+    const { out, data } = await deliver(type, { ...baseAccess, status: 'SUSPENDED' }, { id: 'sub_1', status });
     expect(out.handled).toBe(true);
-    expect(prisma.appTenant.update).not.toHaveBeenCalled();
+    expect(data).toBeUndefined();
   });
 
-  it('subscription sync maps stripe statuses onto the AppTenant row', async () => {
+  it('maps the state Stripe holds onto the row, whatever the event said', async () => {
     for (const [stripeStatus, expected] of [
       ['active', 'ACTIVE'],
       ['trialing', 'ACTIVE'],
       ['past_due', 'PAST_DUE'],
-      ['canceled', 'SUSPENDED'],
-      ['unpaid', 'SUSPENDED'],
-    ] as const) {
-      const prisma = makePrisma();
-      await makeSvc(prisma).handleEvent(
-        asEvent('customer.subscription.updated', {
-          id: 'sub_1',
-          status: stripeStatus,
-          metadata: { tenantId: 't1', appId: 'a1' },
-        }),
-      );
-      const data = prisma.appTenant.update.mock.calls[0][0].data;
-      expect(data.status).toBe(expected);
-      expect(data.stripeSubscriptionId).toBe('sub_1');
+      ['canceled', 'PAST_DUE'],
+      ['unpaid', 'PAST_DUE'],
+      ['paused', 'PAST_DUE'],
+    ]) {
+      // deliver() always sends an event that says "active".
+      const { data } = await deliver('customer.subscription.updated', { ...baseAccess }, { id: 'sub_1', status: stripeStatus });
+      expect(data).toMatchObject({ status: expected, stripeSubscriptionId: 'sub_1' });
+    }
+  });
+
+  it('an ended subscription closes the window at once, and never reopens it', async () => {
+    const ended = { id: 'sub_1', status: 'canceled' };
+    const first = await deliver('customer.subscription.deleted', { ...baseAccess }, ended);
+    expect(daysAway(first.data.graceUntil)).toBeCloseTo(0, 3);
+    const open = { ...baseAccess, status: 'PAST_DUE', graceUntil: new Date(Date.now() + 5 * DAY) };
+    expect(daysAway((await deliver('customer.subscription.deleted', open, ended)).data.graceUntil)).toBeCloseTo(0, 3);
+    const closed = { ...open, graceUntil: new Date(5) };
+    expect((await deliver('invoice.payment_failed', closed, ended)).data.graceUntil).toEqual(new Date(5));
+  });
+
+  it.each(['incomplete', 'incomplete_expired'])('%s leaves access alone', async (status) => {
+    for (const row of [null, { ...baseAccess, status: 'TRIAL', stripeSubscriptionId: null }]) {
+      const { data } = await deliver('customer.subscription.created', row, { id: 'sub_1', status });
+      expect(data).toBeUndefined();
     }
   });
 
   it('a paid subscription for a pair with no row CREATES it — paying is enablement', async () => {
-    const prisma = makePrisma(null);
-    await makeSvc(prisma).handleEvent(
-      asEvent('customer.subscription.created', {
-        id: 'sub_9',
-        status: 'active',
-        metadata: { tenantId: 't1', appId: 'a1' },
-      }),
-    );
-    const data = prisma.appTenant.create.mock.calls[0][0].data;
-    expect(data).toMatchObject({
-      tenantId: 't1',
-      appId: 'a1',
-      status: 'ACTIVE',
-      stripeSubscriptionId: 'sub_9',
-    });
+    const { data } = await deliver('customer.subscription.created', null, { id: 'sub_1', status: 'active' });
+    expect(data).toMatchObject({ ...PAIR, status: 'ACTIVE', stripeSubscriptionId: 'sub_1' });
+  });
+
+  it('an ended subscription creates nothing where there is no row', async () => {
+    const { data } = await deliver('customer.subscription.deleted', null, { id: 'sub_1', status: 'canceled' });
+    expect(data).toBeUndefined();
   });
 
   it('a sync clears trialEndsAt — the subscription replaces the trial', async () => {
-    const prisma = makePrisma({ ...baseAccess, status: 'TRIAL', trialEndsAt: new Date() });
-    await makeSvc(prisma).handleEvent(
-      asEvent('customer.subscription.created', {
-        id: 'sub_1',
-        status: 'active',
-        metadata: { tenantId: 't1', appId: 'a1' },
-      }),
-    );
-    expect(prisma.appTenant.update.mock.calls[0][0].data.trialEndsAt).toBeNull();
+    const row = { ...baseAccess, status: 'TRIAL', trialEndsAt: new Date(), stripeSubscriptionId: null };
+    const { data } = await deliver('customer.subscription.created', row, { id: 'sub_1', status: 'active' });
+    expect(data.trialEndsAt).toBeNull();
   });
 
-  it('ignores terminal events from a replaced (stale) subscription', async () => {
-    const prisma = makePrisma({ ...baseAccess, stripeSubscriptionId: 'sub_NEW' });
-    const out = await makeSvc(prisma).handleEvent(
-      asEvent('customer.subscription.deleted', {
-        id: 'sub_OLD',
-        status: 'canceled',
-        metadata: { tenantId: 't1', appId: 'a1' },
-      }),
-    );
+  it.each(['past_due', 'canceled', 'unpaid'])('%s from a replaced subscription is ignored', async (status) => {
+    const row = { ...baseAccess, stripeSubscriptionId: 'sub_2' };
+    const { out, data } = await deliver('customer.subscription.updated', row, { id: 'sub_1', status });
     expect(out.handled).toBe(true);
-    expect(prisma.appTenant.update).not.toHaveBeenCalled();
+    expect(data).toBeUndefined();
+  });
+
+  it('a paid subscription takes over, unless a newer one is already paid for', async () => {
+    const row = { ...baseAccess, stripeSubscriptionId: 'sub_2' };
+    const mine = { id: 'sub_1', status: 'active', created: 20 };
+    const type = 'customer.subscription.updated';
+    expect((await deliver(type, row, mine, { id: 'sub_2', status: 'canceled', created: 30 })).data.stripeSubscriptionId).toBe('sub_1');
+    expect((await deliver(type, row, mine, { id: 'sub_2', status: 'active', created: 10 })).data.stripeSubscriptionId).toBe('sub_1');
+    expect((await deliver(type, row, mine, { id: 'sub_2', status: 'active', created: 30 })).data).toBeUndefined();
+  });
+
+  it('no subscription has a say once the app was bought outright', async () => {
+    const row = { ...baseAccess, stripeSubscriptionId: null, purchasedAt: new Date() };
+    for (const status of ['active', 'past_due', 'canceled']) {
+      const { data } = await deliver('customer.subscription.updated', row, { id: 'sub_1', status });
+      expect(data).toBeUndefined();
+    }
+  });
+
+  it('reads Stripe only after the pair is locked', async () => {
+    const prisma = makePrisma();
+    const stripe = stripeWith({ id: 'sub_1', status: 'active' });
+    await makeSvc(prisma, stripe).handleEvent(asEvent('customer.subscription.updated', { id: 'sub_1', metadata: PAIR }));
+    expect(prisma.$executeRaw.mock.invocationCallOrder[0]).toBeLessThan(
+      stripe.subscriptions.retrieve.mock.invocationCallOrder[0],
+    );
+  });
+
+  it('a subscription this key cannot see is recorded, not applied', async () => {
+    const { out, data } = await deliver('customer.subscription.updated', { ...baseAccess });
+    expect(out.handled).toBe(false);
+    expect(data).toBeUndefined();
+    expect(audit.record).toHaveBeenCalledWith('billing.orphan_subscription', expect.anything());
+  });
+
+  it('a Stripe outage throws, so Stripe delivers the event again', async () => {
+    const stripe = { subscriptions: { retrieve: jest.fn().mockRejectedValue(new Error('timeout')) } };
+    await expect(
+      makeSvc(makePrisma(), stripe).handleEvent(asEvent('customer.subscription.updated', { id: 'sub_1', metadata: PAIR })),
+    ).rejects.toThrow('timeout');
   });
 
   it('acknowledges a subscription naming an unknown tenant instead of 500ing', async () => {
     // A 500 makes Stripe retry the same event for days and eventually disable
     // the endpoint - one orphan must never stop billing sync for everyone.
     const prisma = makePrisma(null);
-    const fk = Object.assign(new Error('FK violation'), { code: 'P2003' });
-    prisma.appTenant.create.mockRejectedValueOnce(fk);
-    const out = await makeSvc(prisma).handleEvent(
-      asEvent('customer.subscription.created', {
-        id: 'sub_orphan',
-        status: 'active',
-        metadata: { tenantId: 'purged-tenant', appId: 'a1' },
-      }),
+    prisma.appTenant.create.mockRejectedValueOnce(Object.assign(new Error('FK violation'), { code: 'P2003' }));
+    const meta = { tenantId: 'purged-tenant', appId: 'a1' };
+    const out = await makeSvc(prisma, stripeWith({ id: 'sub_orphan', status: 'active' })).handleEvent(
+      asEvent('customer.subscription.created', { id: 'sub_orphan', status: 'active', metadata: meta }),
     );
     expect(out.handled).toBe(false); // acknowledged (200), not applied
     expect(audit.record).toHaveBeenCalledWith('billing.orphan_subscription', {
-      detail: {
-        stripeSubscriptionId: 'sub_orphan',
-        tenantId: 'purged-tenant',
-        appId: 'a1',
-        stripeStatus: 'active',
-      },
+      detail: { stripeSubscriptionId: 'sub_orphan', ...meta, stripeStatus: 'active' },
     });
   });
 
@@ -252,12 +311,8 @@ describe('per-app event handling', () => {
     const prisma = makePrisma(null);
     prisma.appTenant.create.mockRejectedValueOnce(new Error('connection reset'));
     await expect(
-      makeSvc(prisma).handleEvent(
-        asEvent('customer.subscription.created', {
-          id: 'sub_1',
-          status: 'active',
-          metadata: { tenantId: 't1', appId: 'a1' },
-        }),
+      makeSvc(prisma, stripeWith({ id: 'sub_1', status: 'active' })).handleEvent(
+        asEvent('customer.subscription.created', { id: 'sub_1', metadata: PAIR }),
       ),
     ).rejects.toThrow('connection reset');
   });
@@ -276,7 +331,31 @@ describe('per-app event handling', () => {
     const call = prisma.appTenant.upsert.mock.calls[0][0];
     expect(call.create).toMatchObject({ tenantId: 't1', appId: 'a1', status: 'ACTIVE', plan: 'lifetime' });
     // Re-purchase lifts grace/trial; it never leaves a paid pair suspended.
-    expect(call.update).toMatchObject({ status: 'ACTIVE', graceUntil: null, trialEndsAt: null });
+    expect(call.update).toMatchObject({
+      status: 'ACTIVE',
+      graceUntil: null,
+      trialEndsAt: null,
+      stripeSubscriptionId: null,
+      purchasedAt: expect.any(Date),
+    });
+  });
+
+  it.each([
+    ['checkout.session.async_payment_succeeded', 'paid', true],
+    ['checkout.session.completed', 'no_payment_required', true],
+    ['checkout.session.completed', 'unpaid', false],
+  ])('%s with payment_status %s grants: %s', async (type, payment_status, grants) => {
+    const prisma = makePrisma(null);
+    await makeSvc(prisma).handleEvent(asEvent(type, { id: 'cs_1', mode: 'payment', payment_status, metadata: PAIR }));
+    expect(prisma.appTenant.upsert).toHaveBeenCalledTimes(grants ? 1 : 0);
+  });
+
+  it('the same purchase delivered twice does not undo a suspension', async () => {
+    const prisma = makePrisma({ ...baseAccess, status: 'SUSPENDED', purchasedAt: new Date(50_000) });
+    await makeSvc(prisma).handleEvent(
+      asEvent('checkout.session.completed', { id: 'cs_1', created: 50, mode: 'payment', payment_status: 'paid', metadata: PAIR }),
+    );
+    expect(prisma.appTenant.upsert).not.toHaveBeenCalled();
   });
 
   it('an unpaid or subscription-mode checkout.session.completed is ignored', async () => {
@@ -325,6 +404,8 @@ describe('per-app event handling', () => {
 
 describe('checkout', () => {
   const fakeStripe = () => ({
+    // The workspace's earlier subscription has ended, so it may buy again.
+    ...stripeWith({ id: 'sub_1', status: 'canceled' }),
     customers: { create: jest.fn().mockResolvedValue({ id: 'cus_new' }) },
     checkout: { sessions: { create: jest.fn().mockResolvedValue({ url: 'https://stripe.test/c' }) } },
     billingPortal: { sessions: { create: jest.fn().mockResolvedValue({ url: 'https://stripe.test/p' }) } },
@@ -398,7 +479,7 @@ describe('checkout', () => {
   it('a tier with a trial passes it to Stripe', async () => {
     const stripe = fakeStripe();
     const trial = { ...PRICES[0], trialDays: 14 };
-    await makeSvc(makePrisma(undefined, [trial]), stripe).checkout(dto, app);
+    await makeSvc(makePrisma({ ...baseAccess, stripeSubscriptionId: null }, [trial]), stripe).checkout(dto, app);
     expect(stripe.checkout.sessions.create.mock.calls[0][0].subscription_data.trial_period_days).toBe(14);
   });
 
@@ -458,7 +539,60 @@ describe('checkout', () => {
     prisma.tenant.findUnique.mockResolvedValue({ ...baseTenant, stripeCustomerId: null });
     await makeSvc(prisma, stripe).checkout({ ...dto, tier: 'starter' }, app);
     expect(stripe.customers.create).toHaveBeenCalled();
-    expect(prisma.tenant.update.mock.calls[0][0].data.stripeCustomerId).toBe('cus_new');
+    expect(prisma.tenant.updateMany.mock.calls[0][0]).toEqual({
+      where: { id: 't1', stripeCustomerId: null },
+      data: { stripeCustomerId: 'cus_new' },
+    });
+    expect(stripe.customers.create.mock.calls[0][1].idempotencyKey).toMatch(/^tenant-customer-t1-/);
+  });
+
+  it('two first checkouts at once share the customer that was stored', async () => {
+    const stripe = fakeStripe();
+    const prisma = makePrisma();
+    prisma.tenant.findUnique
+      .mockResolvedValueOnce({ ...baseTenant, stripeCustomerId: null })
+      .mockResolvedValueOnce({ ...baseTenant, stripeCustomerId: 'cus_first' });
+    prisma.tenant.updateMany.mockResolvedValue({ count: 0 });
+    await makeSvc(prisma, stripe).checkout({ ...dto, tier: 'starter' }, app);
+    expect(stripe.checkout.sessions.create.mock.calls[0][0].customer).toBe('cus_first');
+  });
+
+  describe('what a workspace may buy', () => {
+    const buy = (access: Record<string, unknown>, price: Record<string, unknown>, status?: string) => {
+      const stripe = { ...fakeStripe(), ...stripeWith(...(status ? [{ id: 'sub_1', status }] : [])) };
+      const prisma = makePrisma({ ...baseAccess, ...access }, [{ ...PRICES[0], ...price }]);
+      return { stripe, done: makeSvc(prisma, stripe).checkout(dto, app) };
+    };
+
+    it.each(['active', 'trialing', 'past_due'])('not a second subscription while one is %s', async (status) => {
+      const { stripe, done } = buy({}, {}, status);
+      await expect(done).rejects.toThrow(/billing portal/);
+      expect(stripe.checkout.sessions.create).not.toHaveBeenCalled();
+    });
+
+    it('a new subscription once the old one has ended, without a second trial', async () => {
+      const { stripe, done } = buy({}, { trialDays: 14 }, 'canceled');
+      await done;
+      expect(stripe.checkout.sessions.create.mock.calls[0][0].subscription_data).not.toHaveProperty('trial_period_days');
+    });
+
+    it('no second trial after the signup trial', async () => {
+      const row = { status: 'TRIAL', trialEndsAt: new Date(), stripeSubscriptionId: null };
+      const { stripe, done } = buy(row, { trialDays: 14 });
+      await done;
+      expect(stripe.checkout.sessions.create.mock.calls[0][0].subscription_data).not.toHaveProperty('trial_period_days');
+    });
+
+    it('nothing more once bought outright, except a different one-time tier', async () => {
+      const row = { stripeSubscriptionId: null, purchasedAt: new Date(), plan: 'starter' };
+      await expect(buy(row, {}).done).rejects.toThrow(/outright/);
+      await expect(buy(row, { interval: 'once' }).done).rejects.toThrow(/outright/);
+      await expect(buy(row, { interval: 'once', tier: 'plus' }).done).resolves.toBeDefined();
+    });
+
+    it('not a price that is no longer offered', async () => {
+      await expect(buy({}, { sellable: false }, 'canceled').done).rejects.toThrow(/no longer offered/);
+    });
   });
 
   it('reports billing unconfigured when no key and no client are present', async () => {
@@ -772,6 +906,17 @@ describe('entitlement', () => {
     const out = await svcFor({ ...baseAccess, status: 'SUSPENDED' }).entitlement('t1', app);
     expect(out).toMatchObject({ enabled: false, status: 'SUSPENDED' });
   });
+
+  it.each([
+    ['suspended', { status: 'SUSPENDED' }],
+    ['deleted', { deletedAt: new Date() }],
+    ['past its own grace window', { status: 'PAST_DUE', graceUntil: new Date(0) }],
+  ])('a workspace that is %s is disabled, as it is at sign-in', async (_name, tenant) => {
+    const prisma = makePrisma();
+    prisma.tenant.findUnique.mockResolvedValue({ ...baseTenant, ...tenant });
+    const out = await makeSvc(prisma).entitlement('t1', app);
+    expect(out).toMatchObject({ enabled: false, status: 'ACTIVE' });
+  });
 });
 
 
@@ -842,6 +987,20 @@ describe('price mode', () => {
         { id: 'a1', clientId: 'c1', name: 'App' } as never,
       ),
     ).rejects.toThrow(/live keys/);
+  });
+
+  it('sells the price of the running mode when a tier is registered in both', async () => {
+    setMode('live');
+    const stripe = { checkout: { sessions: { create: jest.fn().mockResolvedValue({ url: 'u' }) } } };
+    const both = [PRICES[0], { ...PRICES[0], stripePriceId: 'price_live', livemode: true }];
+    const prisma = makePrisma({ ...baseAccess, stripeSubscriptionId: null }, both);
+    for (const pick of [{ tier: 'starter' }, {}]) {
+      await makeSvc(prisma, stripe).checkout(
+        { tenantId: 't1', ...pick, successUrl: 'https://app.test/ok', cancelUrl: 'https://app.test/no' } as never,
+        app,
+      );
+      expect(stripe.checkout.sessions.create.mock.lastCall[0].line_items[0].price).toBe('price_live');
+    }
   });
 
   it('lists only the prices sellable in the current mode', async () => {

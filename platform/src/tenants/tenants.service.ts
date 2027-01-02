@@ -5,6 +5,7 @@
 import { ConflictException, Injectable, NotFoundException } from '@nestjs/common';
 import { PrismaService } from '../core/prisma.service';
 import { AuditService } from '../audit/audit.service';
+import { config } from '../config';
 import { CreateTenantDto, SetAppAccessDto, UpdateTenantDto } from './dto';
 
 @Injectable()
@@ -72,8 +73,24 @@ export class TenantsService {
       status: dto.status ?? undefined,
       plan: dto.plan ?? undefined,
       trialEndsAt: dto.trialEndsAt ? new Date(dto.trialEndsAt) : undefined,
-      graceUntil: dto.graceUntil ? new Date(dto.graceUntil) : undefined,
+      // Back in good standing: an old deadline left behind would be reused by
+      // the next failed payment, which would then get no grace at all.
+      graceUntil: dto.graceUntil
+        ? new Date(dto.graceUntil)
+        : dto.status === 'ACTIVE' || dto.status === 'TRIAL'
+          ? null
+          : undefined,
     };
+    if (dto.status === 'PAST_DUE' && !changes.graceUntil) {
+      // With no deadline at all, past due would mean open for good.
+      const current = await this.prisma.appTenant.findUnique({
+        where: { tenantId_appId: { tenantId, appId } },
+        select: { graceUntil: true },
+      });
+      if (!current?.graceUntil) {
+        changes.graceUntil = new Date(Date.now() + config.stripe.graceDays * 86_400_000);
+      }
+    }
     const access = await this.prisma.appTenant.upsert({
       where: { tenantId_appId: { tenantId, appId } },
       create: { tenantId, appId, ...changes, plan: dto.plan ?? 'free' },
@@ -174,6 +191,7 @@ export class TenantsService {
         plan: a.plan,
         trialEndsAt: a.trialEndsAt,
         graceUntil: a.graceUntil,
+        purchasedAt: a.purchasedAt,
       })),
       users: users.map((u) => ({
         id: u.id,

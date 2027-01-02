@@ -273,19 +273,20 @@ export class RevenueService {
     const refundsByCustomer: Record<string, CurrencyAmounts> = {};
     const grossYtd: CurrencyAmounts = {};
     const taxYtd: CurrencyAmounts = {};
-    for await (const invoice of this.stripe.invoices.list({
-      status: 'paid',
-      created: { gte: since },
-      limit: 100,
-    })) {
+    // Stripe cannot filter invoices by when they were paid, and an invoice from
+    // last year can be paid in this one, so the year is applied here.
+    for await (const invoice of this.stripe.invoices.list({ status: 'paid', limit: 100 })) {
       const paidAt = new Date(
         ((invoice.status_transitions?.paid_at ?? invoice.created) as number) * 1000,
       );
+      if (paidAt < yearStart) continue;
       addMonthly(grossByMonth, paidAt, invoice.currency, invoice.amount_paid);
       addAmount(grossYtd, invoice.currency, invoice.amount_paid);
       // Whatever Stripe reported as tax — this module never computes a tax
       // figure of its own. Older API shapes call it `tax`.
-      const tax = (invoice as unknown as { tax: number | null }).tax;
+      const tax = invoice.total_taxes
+        ? invoice.total_taxes.reduce((sum, t) => sum + t.amount, 0)
+        : (invoice as unknown as { tax?: number | null }).tax;
       if (tax) addAmount(taxYtd, invoice.currency, tax);
       // Who paid it. An invoice with no customer cannot be attributed and is
       // left out of the per-tenant view rather than guessed at — the system

@@ -311,7 +311,8 @@ Generated app (.env)
   deploy environment — never commit them. .env files are gitignored.
 - Stripe: point a dashboard webhook at POST /billing/webhook with events
   customer.subscription.*, invoice.paid, invoice.payment_failed,
-  checkout.session.completed (one-time purchases), and set
+  checkout.session.completed and checkout.session.async_payment_succeeded
+  (one-time purchases), and set
   STRIPE_WEBHOOK_SECRET. Register what each app sells on the console's Apps
   page — any number of tiers and billing periods per app; the amount and
   cadence are read from Stripe, never typed.

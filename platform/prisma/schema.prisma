@@ -218,10 +218,11 @@ model AppPrice {
   createdAt     DateTime @default(now())
   updatedAt     DateTime @updatedAt
 
-  // Exactly one price per (tier, billing period), so "check out pro/yearly"
+  // Exactly one price per (mode, tier, billing period), so "check out pro/yearly"
   // resolves to one row rather than an arbitrary pick between duplicates.
   // Multi-currency would extend this key and the selector together.
-  @@unique([appId, tier, interval, intervalCount])
+  @@unique([appId, livemode, tier, interval, intervalCount])
+  @@index([appId, livemode])
   @@index([appId])
   @@map("app_prices")
 }
@@ -248,6 +249,9 @@ model AppTenant {
   graceUntil  DateTime?
   // The Stripe subscription that owns this row's status (one sub per app+tenant).
   stripeSubscriptionId String? @unique
+  // Set when the app was bought outright. Access no longer follows any
+  // subscription, so one that ends later cannot take it away.
+  purchasedAt DateTime?
   createdAt   DateTime        @default(now())
   updatedAt   DateTime        @updatedAt
 

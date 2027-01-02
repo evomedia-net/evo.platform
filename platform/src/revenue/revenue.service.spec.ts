@@ -102,6 +102,12 @@ function service(
   return new RevenueService(makePrisma(prices, tenants) as never, health as never, stripe);
 }
 
+// The fixtures are dated August 2025 and the report covers the current year.
+beforeAll(() => {
+  jest.useFakeTimers({ now: new Date('2025-09-01T00:00:00Z'), doNotFake: ['nextTick', 'setImmediate'] });
+});
+afterAll(() => jest.useRealTimers());
+
 describe('RevenueService', () => {
   it('counts plans by app, plan and interval, and totals', async () => {
     const svc = service(
@@ -169,6 +175,20 @@ describe('RevenueService', () => {
     expect(b.refundTreatment).toBe('refund-month');
   });
 
+  it('tax is read from total_taxes, the shape Stripe sends now', async () => {
+    const inv = { ...invoice(1000, 'usd', undefined, null), total_taxes: [{ amount: 60 }, { amount: 25 }] };
+    const report = await service(makeStripe({ invoices: [inv] })).report();
+    expect(report.snapshot?.billed.taxYtd).toEqual({ usd: 85 });
+  });
+
+  it('an invoice counts in the year it was paid, not the year it was made', async () => {
+    const jan = Date.UTC(new Date().getUTCFullYear(), 0, 1) / 1000;
+    const made = { ...invoice(900, 'usd', jan), created: jan - 86_400 };
+    const paidLastYear = invoice(500, 'usd', jan - 1);
+    const report = await service(makeStripe({ invoices: [made, paidLastYear] })).report();
+    expect(report.snapshot?.billed.grossYtd).toEqual({ usd: 900 });
+  });
+
   it('a failed pull serves the last good snapshot, marked stale', async () => {
     const good = makeStripe({ subs: [sub()] });
     const prisma = makePrisma();
@@ -232,6 +252,8 @@ describe('RevenueService', () => {
 // answer has to reconcile with the dashboard totals — which it can only do if
 // both come from ONE pull of a ledger that moves.
 
+const THIS_YEAR = 1_754_000_000; // August 2025, as the clock above is set
+
 describe('RevenueService.byTenant', () => {
   const TENANT = {
     id: 't1',
@@ -244,7 +266,7 @@ describe('RevenueService.byTenant', () => {
   it('attributes paid invoices to the tenant that owns the customer', async () => {
     const stripe = makeStripe({
       invoices: [
-        { currency: 'usd', amount_paid: 5000, created: 1, customer: 'cus_acme', status_transitions: { paid_at: 1 } },
+        { currency: 'usd', amount_paid: 5000, created: THIS_YEAR, customer: 'cus_acme', status_transitions: { paid_at: THIS_YEAR } },
       ],
     });
     const out = await service(stripe, [], makeHealth(), [TENANT]).byTenant();
@@ -258,10 +280,10 @@ describe('RevenueService.byTenant', () => {
   it('subtracts refunds from that tenant, not from the pool', async () => {
     const stripe = makeStripe({
       invoices: [
-        { currency: 'usd', amount_paid: 5000, created: 1, customer: 'cus_acme', status_transitions: { paid_at: 1 } },
+        { currency: 'usd', amount_paid: 5000, created: THIS_YEAR, customer: 'cus_acme', status_transitions: { paid_at: THIS_YEAR } },
       ],
       refunds: [
-        { status: 'succeeded', currency: 'usd', amount: 1500, created: 2, charge: { customer: 'cus_acme' } },
+        { status: 'succeeded', currency: 'usd', amount: 1500, created: THIS_YEAR, charge: { customer: 'cus_acme' } },
       ],
     });
     const out = await service(stripe, [], makeHealth(), [TENANT]).byTenant();
@@ -274,7 +296,7 @@ describe('RevenueService.byTenant', () => {
   it('shows a paying customer with no matching tenant rather than dropping it', async () => {
     const stripe = makeStripe({
       invoices: [
-        { currency: 'usd', amount_paid: 900, created: 1, customer: 'cus_ghost', status_transitions: { paid_at: 1 } },
+        { currency: 'usd', amount_paid: 900, created: THIS_YEAR, customer: 'cus_ghost', status_transitions: { paid_at: THIS_YEAR } },
       ],
     });
     const out = await service(stripe, [], makeHealth(), []).byTenant();
@@ -287,8 +309,8 @@ describe('RevenueService.byTenant', () => {
   it('puts the biggest payer first', async () => {
     const stripe = makeStripe({
       invoices: [
-        { currency: 'usd', amount_paid: 100, created: 1, customer: 'cus_small', status_transitions: { paid_at: 1 } },
-        { currency: 'usd', amount_paid: 9000, created: 1, customer: 'cus_acme', status_transitions: { paid_at: 1 } },
+        { currency: 'usd', amount_paid: 100, created: THIS_YEAR, customer: 'cus_small', status_transitions: { paid_at: THIS_YEAR } },
+        { currency: 'usd', amount_paid: 9000, created: THIS_YEAR, customer: 'cus_acme', status_transitions: { paid_at: THIS_YEAR } },
       ],
     });
     const out = await service(stripe, [], makeHealth(), [TENANT]).byTenant();
@@ -299,7 +321,7 @@ describe('RevenueService.byTenant', () => {
   // views legitimately differ — better than inventing an owner for it.
   it('leaves an unattributable invoice out of the per-tenant view', async () => {
     const stripe = makeStripe({
-      invoices: [{ currency: 'usd', amount_paid: 700, created: 1, status_transitions: { paid_at: 1 } }],
+      invoices: [{ currency: 'usd', amount_paid: 700, created: THIS_YEAR, status_transitions: { paid_at: THIS_YEAR } }],
     });
     const out = await service(stripe, [], makeHealth(), []).byTenant();
     expect(out.tenants).toEqual([]);

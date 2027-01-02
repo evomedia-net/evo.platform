@@ -192,7 +192,8 @@ Stripe subscriptions, **per app**: the tenant has one Stripe customer, and each
 one app's lapse never touches the tenant's other apps. Set `STRIPE_SECRET_KEY` +
 `STRIPE_WEBHOOK_SECRET`, give each sellable app a Stripe Price in the console
 ("Stripe price" on the app card), and point a Stripe webhook at `/billing/webhook`
-(events: `customer.subscription.*`, `invoice.paid`, `invoice.payment_failed`).
+(events: `customer.subscription.*`, `invoice.paid`, `invoice.payment_failed`,
+`checkout.session.completed`, `checkout.session.async_payment_succeeded`).
 
 Apps request checkout with their client credentials; the platform tags the
 subscription with tenant + app so webhook events route to the right pair. Payment
