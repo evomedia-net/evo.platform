@@ -272,7 +272,8 @@ export async function resetPassword(
   const passwordHash = await hashPassword(password);
   const updated = await prisma.user.updateMany({
     where: { email, platformUserId: null },
-    data: { passwordHash },
+    // The new version ends every session opened with the old password.
+    data: { passwordHash, sessionVersion: { increment: 1 } },
   });
   if (updated.count === 0) return { error: "Account not found" };
   await audit("auth.password_reset", { detail: { email } });

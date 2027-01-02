@@ -49,6 +49,9 @@ model User {
   email         String
   name          String?
   passwordHash  String? // null in platform mode — the platform owns the password
+  /// Raised by every password change. A session carries the value it was made
+  /// with and ends when the two differ. Standalone mode only.
+  sessionVersion Int         @default(0)
   emailVerified DateTime?
   image         String?
   createdAt     DateTime     @default(now())

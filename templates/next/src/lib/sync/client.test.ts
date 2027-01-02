@@ -12,7 +12,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { TenantDatabase, getMeta, setMeta } from "@/lib/offline/tenantDb";
 import { enqueue } from "@/lib/offline/outbox";
 import { getLastSyncedAt, runSync } from "./client";
-import type { SyncResponseV2 } from "./protocol";
+import { BILLING_ONLY_ERROR, type SyncResponseV2 } from "./protocol";
 
 let db: TenantDatabase;
 const fetchMock = vi.fn();
@@ -26,6 +26,7 @@ function page(over: Partial<SyncResponseV2> = {}): SyncResponseV2 {
     rejected: [],
     changes: { projects: [], tasks: [] },
     cursor: "0",
+    horizon: "0",
     hasMore: false,
     resyncRequired: false,
     ...over,
@@ -64,6 +65,35 @@ beforeEach(async () => {
 afterEach(() => {
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
+});
+
+describe("starting and refusals", () => {
+  it("remembers the horizon it started under, and names it from then on", async () => {
+    fetchMock
+      .mockResolvedValueOnce(reply(page({ cursor: "5", horizon: "90", hasMore: true })))
+      .mockResolvedValueOnce(reply(page({ cursor: "9", horizon: "95" })));
+    await runSync(db);
+    expect(sentBody(0).horizon).toBeUndefined();
+    expect(sentBody(1)).toMatchObject({ cursor: "5", horizon: "90" });
+    expect(await getMeta(db, "horizon")).toBe("90");
+  });
+
+  it("says how many changes the server refused", async () => {
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    await enqueue(db, { table: "project", op: "delete", rowId: "p1" });
+    const [row] = await db.outbox.toArray();
+    fetchMock.mockResolvedValue(reply(page({ rejected: [{ seq: row!.seq!, reason: "invalid" }] })));
+    expect(await runSync(db)).toMatchObject({ kind: "idle", refused: 1 });
+    expect(await db.outbox.count()).toBe(0);
+  });
+
+  it("keeps the queue while the workspace has lapsed", async () => {
+    await enqueue(db, { table: "project", op: "delete", rowId: "p1" });
+    fetchMock.mockResolvedValue(reply({ error: BILLING_ONLY_ERROR }, 403));
+    expect(await runSync(db)).toMatchObject({ kind: "error", message: expect.stringMatching(/subscription/) });
+    expect(await db.outbox.count()).toBe(1);
+    expect(BILLING_ONLY_ERROR).toBe("billing-only"); // what auth/dal answers
+  });
 });
 
 describe("transport failures", () => {

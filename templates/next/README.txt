@@ -69,7 +69,17 @@ The answer is remembered per member for five minutes in the server process
 stays usable. Only an explicit "not active" ends a session. If the platform is
 unreachable, slow, or too old to have the route, the session carries on and the server
 logs a line starting [platform] member standing. "Not active" is everything a fresh
-sign-in would be refused for, including an app trial that has ended.
+sign-in would be refused for.
+
+When a trial or a grace period ends, the platform still admits the workspace's admins,
+billing-only. The app then shows them the billing card in place of every page, and
+every API route answers 403 billing-only unless it calls
+requireApiSession({ allowBillingOnly: true }), which only the routes for paying do. The
+platform is asked again every ten seconds in that state, so the app opens as soon as the
+payment lands. Changes made offline wait in the browser until then.
+
+In standalone mode a changed or reset password ends the account's other sessions within a
+minute (User.sessionVersion).
 
 Offline-first sync (the flagship)
 ---------------------------------
@@ -79,7 +89,12 @@ Offline-first sync (the flagship)
 - The sync client drains the outbox to /api/sync and pulls changes by rowVersion
   cursor (one global Postgres sequence, trigger-assigned; see the init migration).
 - Conflicts: server-receive-order last-write-wins. Deletes are tombstones. Stale clients
-  past the GC horizon get resyncRequired and re-pull from scratch.
+  past the GC horizon get resyncRequired and re-pull from scratch. If you add a job that
+  purges tombstones, record the highest purged rowVersion in SyncGcHorizon.
+- Each change in a batch is saved on its own. One the database refuses is dropped from the
+  queue and the sync button says so; the others are stored.
+- A project that is edited on one device after another deleted it comes back on both, with
+  its tasks.
 - Multi-tab safe (Web Locks), mid-flight edits never clobbered (outbox coalescing).
 - Every sync request names the workspace its browser database belongs to, and the
   server answers 409 workspace-mismatch unless that is the signed-in workspace. A page

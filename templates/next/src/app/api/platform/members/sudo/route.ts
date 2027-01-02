@@ -24,7 +24,7 @@ export async function POST(req: NextRequest) {
   }
   let session;
   try {
-    session = await requireApiSession();
+    session = await requireApiSession({ allowBillingOnly: true });
   } catch (res) {
     if (res instanceof Response) return res;
     throw res;

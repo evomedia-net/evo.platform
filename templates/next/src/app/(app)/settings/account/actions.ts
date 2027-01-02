@@ -5,6 +5,7 @@
 "use server";
 
 import { z } from "zod";
+import { signIn } from "@/auth";
 import { prisma } from "@/lib/prisma";
 import { verifySession } from "@/lib/auth/dal";
 import { hashPassword, newPassword, verifyPassword } from "@/lib/auth/password";
@@ -57,8 +58,22 @@ export async function changePassword(
 
   await prisma.user.update({
     where: { id: user.id },
-    data: { passwordHash: await hashPassword(parsed.data.next) },
+    // The new version ends every session, this one included.
+    data: {
+      passwordHash: await hashPassword(parsed.data.next),
+      sessionVersion: { increment: 1 },
+    },
   });
   await audit("auth.password_changed", { tenantId: session.tenantId, userId: user.id });
-  return { error: null, ok: "Password updated" };
+  try {
+    await signIn("credentials", {
+      email: user.email,
+      password: parsed.data.next,
+      redirect: false,
+    });
+  } catch {
+    // The password is changed either way; only this session was not renewed.
+    return { error: null, ok: "Password updated. Sign in again with the new one." };
+  }
+  return { error: null, ok: "Password updated. Other devices are signed out." };
 }

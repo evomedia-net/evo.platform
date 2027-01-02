@@ -585,8 +585,26 @@ describe("platformMemberStanding", () => {
         active: true,
         tenantAdmin: true,
         roles: ["admin"],
+        billingOnly: false,
       });
       expect(getMemberStanding).not.toHaveBeenCalled();
+    });
+
+    it("asks again soon about a lapsed workspace, so paying lets its admin back in", async () => {
+      const [userId, tenantId] = pair();
+      vi.useFakeTimers({ now: Date.now() });
+      try {
+        getMemberStanding.mockResolvedValue({ active: true, tenantAdmin: true, roles: ["admin"], billingOnly: true });
+        expect((await platformMemberStanding(userId, tenantId))?.billingOnly).toBe(true);
+        await platformMemberStanding(userId, tenantId);
+        expect(getMemberStanding).toHaveBeenCalledTimes(1);
+
+        getMemberStanding.mockResolvedValue({ active: true, tenantAdmin: true, roles: ["admin"], billingOnly: false });
+        vi.setSystemTime(Date.now() + 15_000);
+        expect((await platformMemberStanding(userId, tenantId))?.billingOnly).toBe(false);
+      } finally {
+        vi.useRealTimers();
+      }
     });
 
     it("replaces a remembered 'not active', so a reactivated member can get back in", async () => {

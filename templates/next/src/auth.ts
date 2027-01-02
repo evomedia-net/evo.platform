@@ -74,8 +74,8 @@ export const { handlers, auth, signIn, signOut } = NextAuth({
             const result = await getPlatform().login({ tenantSlug: workspace, email, password });
             const provisioned = await provisionFromPlatform(result);
             if (!provisioned) return null;
-            const { user, tenantId } = provisioned;
-            return { id: user.id, email: user.email, name: user.name, tenantId };
+            const { user, tenantId, billingOnly } = provisioned;
+            return { id: user.id, email: user.email, name: user.name, tenantId, billingOnly };
           } catch {
             return null; // invalid credentials / suspended tenant / platform unreachable
           }
@@ -88,7 +88,14 @@ export const { handlers, auth, signIn, signOut } = NextAuth({
         if (!user?.passwordHash) return null;
         const ok = await verifyPassword(password, user.passwordHash);
         if (!ok) return null;
-        return { id: user.id, email: user.email, name: user.name };
+        return {
+          id: user.id,
+          email: user.email,
+          name: user.name,
+          // Read with the hash that was just checked, so a password changed
+          // in between leaves this session already out of date.
+          sessionVersion: user.sessionVersion,
+        };
       },
     }),
     /** Passkey sign-in (platform mode only). */
@@ -107,8 +114,8 @@ export const { handlers, auth, signIn, signOut } = NextAuth({
           });
           const provisioned = await provisionFromPlatform(result);
           if (!provisioned) return null;
-          const { user, tenantId } = provisioned;
-          return { id: user.id, email: user.email, name: user.name, tenantId };
+          const { user, tenantId, billingOnly } = provisioned;
+          return { id: user.id, email: user.email, name: user.name, tenantId, billingOnly };
         } catch {
           return null;
         }
@@ -124,7 +131,14 @@ export const { handlers, auth, signIn, signOut } = NextAuth({
       // let a sign-in to workspace B hand out a session scoped to workspace A.
       if (user?.id) {
         token.uid = user.id;
-        const authenticatedTenantId = (user as { tenantId?: string }).tenantId;
+        const signedIn = user as {
+          tenantId?: string;
+          billingOnly?: boolean;
+          sessionVersion?: number;
+        };
+        const authenticatedTenantId = signedIn.tenantId;
+        token.billingOnly = signedIn.billingOnly ?? false;
+        token.sessionVersion = signedIn.sessionVersion ?? 0;
         const membership = authenticatedTenantId
           ? await prisma.membership.findUnique({
               where: { userId_tenantId: { userId: user.id, tenantId: authenticatedTenantId } },
@@ -159,6 +173,9 @@ export const { handlers, auth, signIn, signOut } = NextAuth({
           token.role = null;
           token.tenantId = null;
         }
+        // Lapsed: only the billing page is open, until the payment lands.
+        // No answer keeps what the last one said.
+        if (standing) token.billingOnly = standing.billingOnly === true;
       }
 
       // Without this the role written above is frozen for the
@@ -180,12 +197,18 @@ export const { handlers, auth, signIn, signOut } = NextAuth({
                 tenantId: token.tenantId as string,
               },
             },
+            include: { user: { select: { sessionVersion: true } } },
           });
+          // The password changed after this session was made. A session from
+          // before the version existed counts as version 0.
+          const current =
+            membership &&
+            membership.user.sessionVersion === ((token.sessionVersion as number) ?? 0);
           // Membership gone means removed from the workspace: drop the scope
           // rather than leave a session pointing at a tenant they are no
           // longer in.
-          token.role = membership?.role ?? null;
-          token.tenantId = membership?.tenantId ?? null;
+          token.role = current ? membership.role : null;
+          token.tenantId = current ? membership.tenantId : null;
           token.roleCheckedAt = Date.now();
         }
       }
@@ -196,6 +219,7 @@ export const { handlers, auth, signIn, signOut } = NextAuth({
         session.user.id = (token.uid as string) ?? "";
         session.user.tenantId = (token.tenantId as string | null) ?? null;
         session.user.role = (token.role as string | null) ?? null;
+        session.user.billingOnly = token.billingOnly === true;
       }
       return session;
     },

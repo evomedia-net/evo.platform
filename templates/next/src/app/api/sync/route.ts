@@ -35,6 +35,7 @@ const requestSchema = z.object({
   tenantId: z.string().min(1).max(100),
   clientId: z.string().max(100),
   cursor: z.string().regex(/^\d+$/),
+  horizon: z.string().regex(/^\d+$/).optional(),
   pullLimit: z.number().int().optional(),
   mutations: z.array(mutationSchema).max(5000),
 });
@@ -70,7 +71,7 @@ export async function POST(req: Request) {
     return NextResponse.json({ error: WORKSPACE_MISMATCH }, { status: 409 });
   }
 
-  const { cursor, pullLimit, mutations } = parsed.data;
+  const { cursor, horizon: startedAt, pullLimit, mutations } = parsed.data;
   const limit = Math.max(1, Math.min(pullLimit ?? DEFAULT_PULL_LIMIT, MAX_PULL_LIMIT));
 
   try {
@@ -83,15 +84,22 @@ export async function POST(req: Request) {
 
         // A cursor older than the GC horizon may have missed hard-deleted
         // tombstones — mutations still applied above (no data loss), but the
-        // client must wipe its replica and re-pull from scratch.
+        // client must wipe its replica and re-pull from scratch. Unless it
+        // started from scratch under this same horizon: then nothing has been
+        // purged since, and sending it back would never let it finish.
         const gc = await tx.syncGcHorizon.findUnique({ where: { id: 1 } });
         const clientCursor = BigInt(cursor);
-        if (gc && clientCursor > BigInt(0) && clientCursor < gc.horizon) {
-          return { apply, pull: null };
+        const horizon = gc?.horizon ?? BigInt(0);
+        if (
+          clientCursor > BigInt(0) &&
+          clientCursor < horizon &&
+          startedAt !== horizon.toString()
+        ) {
+          return { apply, pull: null, horizon };
         }
 
         const pull = await pullChanges(tx, tenantId, clientCursor, limit);
-        return { apply, pull };
+        return { apply, pull, horizon };
       },
       { timeout: 30_000 },
     );
@@ -102,6 +110,7 @@ export async function POST(req: Request) {
         rejected: result.apply.rejected,
         changes: { projects: [], tasks: [] },
         cursor,
+        horizon: result.horizon.toString(),
         hasMore: false,
         resyncRequired: true,
       });
@@ -115,6 +124,7 @@ export async function POST(req: Request) {
         tasks: result.pull.tasks,
       },
       cursor: result.pull.cursor.toString(),
+      horizon: result.horizon.toString(),
       hasMore: result.pull.hasMore,
       resyncRequired: false,
     });

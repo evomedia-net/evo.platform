@@ -23,13 +23,14 @@ export { MEMBER_SUDO_COOKIE, MEMBER_SUDO_PATH };
  *  member (see lib/sudo.ts), or a ready-to-return response. */
 export async function memberProxyGate(
   req: NextRequest,
+  opts: { allowBillingOnly?: boolean } = {},
 ): Promise<{ token: string; res?: never } | { res: NextResponse; token?: never }> {
   if (!isPlatformMode()) {
     return { res: NextResponse.json({ error: "Not available" }, { status: 404 }) };
   }
   let session;
   try {
-    session = await requireApiSession();
+    session = await requireApiSession(opts);
   } catch (res) {
     if (res instanceof Response) return { res: res as NextResponse };
     throw res;

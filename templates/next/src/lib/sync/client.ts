@@ -13,6 +13,7 @@
 import { getMeta, setMeta, type TenantDatabase } from "@/lib/offline/tenantDb";
 import { deleteApplied, hasPending, snapshotForDrain } from "@/lib/offline/outbox";
 import {
+  BILLING_ONLY_ERROR,
   WORKSPACE_MISMATCH,
   type SyncMutation,
   type SyncRequestV2,
@@ -20,7 +21,12 @@ import {
 } from "./protocol";
 
 export type SyncStatus =
-  | { kind: "idle"; lastSyncedAt: string | null }
+  | {
+      kind: "idle";
+      lastSyncedAt: string | null;
+      /** Changes from this device the server refused and will not store. */
+      refused?: number;
+    }
   | { kind: "syncing" }
   | {
       kind: "error";
@@ -33,6 +39,7 @@ export type SyncStatus =
   | { kind: "offline"; lastSyncedAt: string | null };
 
 const CURSOR_KEY = "cursor";
+const HORIZON_KEY = "horizon";
 const CLIENT_ID_KEY = "clientId";
 const LAST_SYNCED_KEY = "lastSyncedAt";
 const MAX_PULL_LOOPS = 50;
@@ -77,6 +84,7 @@ export async function runSync(db: TenantDatabase): Promise<SyncStatus> {
 async function syncOnce(db: TenantDatabase): Promise<SyncStatus> {
   const lastSyncedAt = await getLastSyncedAt(db);
   const clientId = await getClientId(db);
+  let refused = 0;
 
   try {
     for (let loop = 0; loop < MAX_PULL_LOOPS; loop++) {
@@ -91,7 +99,15 @@ async function syncOnce(db: TenantDatabase): Promise<SyncStatus> {
         data: m.data as SyncMutation["data"],
       }));
 
-      const body: SyncRequestV2 = { v: 2, tenantId: db.tenantId, clientId, cursor, mutations };
+      const horizon = (await getMeta(db, HORIZON_KEY)) ?? undefined;
+      const body: SyncRequestV2 = {
+        v: 2,
+        tenantId: db.tenantId,
+        clientId,
+        cursor,
+        horizon,
+        mutations,
+      };
 
       let response: Response;
       try {
@@ -134,6 +150,10 @@ async function syncOnce(db: TenantDatabase): Promise<SyncStatus> {
         } catch {
           /* ignore */
         }
+        if (response.status === 403 && detail === BILLING_ONLY_ERROR) {
+          // Nothing was stored; the queue is sent once the workspace is paid for.
+          detail = "This workspace needs a subscription. Reload this page.";
+        }
         return { kind: "error", message: detail, lastSyncedAt };
       }
 
@@ -163,6 +183,7 @@ async function syncOnce(db: TenantDatabase): Promise<SyncStatus> {
         }
         if (drop.length) await db.outbox.bulkDelete(drop);
         console.warn("[sync] server rejected mutations", data.rejected);
+        refused += data.rejected.length;
       }
 
       // ── Apply pulled changes with pending-write shadowing ──
@@ -198,12 +219,14 @@ async function syncOnce(db: TenantDatabase): Promise<SyncStatus> {
         }
       });
 
+      // Pulled from the start: this is the horizon the replica begins under.
+      if (cursor === "0") await setMeta(db, HORIZON_KEY, data.horizon);
       await setMeta(db, CURSOR_KEY, data.cursor);
 
       if (!data.hasMore) {
         const now = new Date().toISOString();
         await setMeta(db, LAST_SYNCED_KEY, now);
-        return { kind: "idle", lastSyncedAt: now };
+        return { kind: "idle", lastSyncedAt: now, ...(refused ? { refused } : {}) };
       }
     }
     return { kind: "error", message: "Sync did not converge", lastSyncedAt };

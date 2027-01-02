@@ -9,7 +9,7 @@
  * offline or stuck, so each status has to reach the label — an "error" that
  * renders as a tick is worse than no indicator at all.
  */
-import { act, cleanup, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -58,6 +58,14 @@ describe("SyncStatusButton", () => {
     vi.mocked(runSync).mockResolvedValue(status as never);
     renderButton();
     expect(await screen.findByRole("button", { name: new RegExp(label.slice(0, 14), "i") })).toBeTruthy();
+  });
+
+  it("says that changes were refused until it is clicked", async () => {
+    vi.mocked(runSync).mockResolvedValueOnce({ ...idle, refused: 2 } as never);
+    renderButton();
+    const button = await screen.findByRole("button", { name: "2 changes could not be saved" });
+    fireEvent.click(button);
+    expect(await screen.findByRole("button", { name: "Not synced yet" })).toBeTruthy();
   });
 
   it("shows the time of the last successful sync", async () => {

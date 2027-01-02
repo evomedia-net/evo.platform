@@ -10,6 +10,8 @@ declare module "next-auth" {
       id: string;
       tenantId: string | null;
       role: string | null;
+      /** The workspace has lapsed: this admin may only open billing. */
+      billingOnly?: boolean;
     } & DefaultSession["user"];
   }
 }
@@ -19,5 +21,7 @@ declare module "next-auth/jwt" {
     uid?: string;
     tenantId?: string | null;
     role?: string | null;
+    billingOnly?: boolean;
+    sessionVersion?: number;
   }
 }

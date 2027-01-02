@@ -17,6 +17,7 @@
 import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 
 vi.mock("server-only", () => ({}));
+vi.mock("@/auth", () => ({ signIn: vi.fn() }));
 vi.mock("@/lib/audit", () => ({ audit: vi.fn() }));
 vi.mock("@/lib/platform", () => ({ isPlatformMode: vi.fn(() => false) }));
 vi.mock("@/lib/auth/dal", () => ({
@@ -26,6 +27,7 @@ vi.mock("@/lib/prisma", () => ({
   prisma: { user: { findUnique: vi.fn(), update: vi.fn() } },
 }));
 
+import { signIn } from "@/auth";
 import { prisma } from "@/lib/prisma";
 import { isPlatformMode } from "@/lib/platform";
 import { verifySession } from "@/lib/auth/dal";
@@ -53,6 +55,7 @@ beforeEach(() => {
   vi.clearAllMocks();
   vi.mocked(prisma.user.findUnique).mockResolvedValue({
     id: "u1",
+    email: "a@b.c",
     passwordHash: currentHash,
   } as never);
   vi.mocked(prisma.user.update).mockResolvedValue({ id: "u1" } as never);
@@ -66,6 +69,19 @@ describe("changePassword password policy", () => {
 
     expect(res.error).toBeNull();
     expect(prisma.user.update).toHaveBeenCalled();
+  });
+
+  it("ends the other sessions and renews this one", async () => {
+    const next = "correct horse battery staple";
+    const res = await changePassword(state, form(next));
+    expect(vi.mocked(prisma.user.update).mock.calls[0]![0].data).toMatchObject({
+      sessionVersion: { increment: 1 },
+    });
+    expect(signIn).toHaveBeenCalledWith("credentials", { email: "a@b.c", password: next, redirect: false });
+    expect(res.ok).toMatch(/other devices/i);
+
+    vi.mocked(signIn).mockRejectedValueOnce(new Error("no cookie"));
+    expect(await changePassword(state, form(next))).toMatchObject({ error: null, ok: expect.stringMatching(/sign in again/i) });
   });
 
   it.each([
